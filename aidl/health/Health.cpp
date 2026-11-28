@@ -16,6 +16,7 @@
  */
 
 #include <android-base/logging.h>
+#include <android-base/properties.h>
 #include <android/binder_interface_utils.h>
 #include <health-impl/Health.h>
 #include <health/utils.h>
@@ -44,7 +45,9 @@ namespace aidl::android::hardware::health {
 class ChargerCallbackImpl : public ChargerCallback {
   public:
     using ChargerCallback::ChargerCallback;
-    bool ChargerEnableSuspend() override { return true; }
+    bool ChargerEnableSuspend() override {
+        return ::android::base::GetBoolProperty("ro.charger.enable_suspend", true);
+    }
 };
 }  // namespace aidl::android::hardware::health
 #endif
