@@ -46,7 +46,7 @@ class ChargerCallbackImpl : public ChargerCallback {
   public:
     using ChargerCallback::ChargerCallback;
     bool ChargerEnableSuspend() override {
-        return ::android::base::GetBoolProperty("ro.charger.enable_suspend", true);
+        return ::android::base::GetBoolProperty("ro.vendor.charger.enable_suspend", false);
     }
 };
 }  // namespace aidl::android::hardware::health
