@@ -273,9 +273,12 @@ void Health::UpdateHealthInfo(HealthInfo* /* health_info */) {
 
 #ifndef __ANDROID_RECOVERY__
 void Health::UpdateLrpSysfs() {
-    ndk::SpAIBinder thermalBinder(AServiceManager_getService("android.hardware.thermal.IThermal/default"));
+    // Non-blocking check: in offline charger mode, IThermal is not running and
+    // AServiceManager_getService() blocks the single-threaded charger loop for ~5s
+    // on every battery uevent, freezing the animation and power button handling.
+    ndk::SpAIBinder thermalBinder(AServiceManager_checkService("android.hardware.thermal.IThermal/default"));
     if (thermalBinder.get() == nullptr) {
-        LOG(ERROR) << "thermalBinder.get() is null";
+        LOG(DEBUG) << "thermalBinder.get() is null";
         return;
     }
 
