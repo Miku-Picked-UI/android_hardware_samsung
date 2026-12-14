@@ -1,0 +1,62 @@
+/*
+ * SPDX-FileCopyrightText: 2026 The LineageOS Project
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#pragma once
+
+#include <CameraMetadata.h>
+#include <SamsungCameraModule.h>
+#include <aidl/android/hardware/camera/device/StreamConfiguration.h>
+#include <system/camera_metadata.h>
+
+namespace android {
+namespace hardware {
+namespace camera {
+namespace device {
+namespace implementation {
+
+/*
+ * Samsung Exynos camera HALs keep full-resolution Tetra/Remosaic sensor modes (such as 64 MP
+ * 9248x6936 on camera ID 50) hidden in Samsung vendor characteristics tags rather than the
+ * standard ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS table, and require a Samsung Camera app
+ * client tag (samsung.android.control.cameraClient = 1) at stream configuration time so
+ * ExynosCameraParameters::isSupportRemosaicCapture() enables remosaic capture.
+ *
+ * This helper:
+ *  - exposes high-resolution output stream configurations from Samsung's Tetra/Highres vendor tags
+ *    (plus a matching RAW16 size when RAW16 is supported by the camera) in standard
+ *    StreamConfigurationMap characteristics,
+ *  - detects when configureStreams requests an output stream larger than the base binned table
+ *    and injects samsung.android.control.cameraClient = 1 for the HAL session.
+ */
+class SamsungHighResPhoto {
+  public:
+    // Resolves the Samsung vendor tags from the camera module. Safe to call multiple times.
+    static void init(const sp<common::helper::SamsungCameraModule>& module);
+
+    // Adds the high-resolution picture/RAW configurations of the HAL to static characteristics.
+    static void patchCharacteristics(common::helper::CameraMetadata* chars);
+
+    // Returns true if |config| requests an output stream larger than the camera's base binned
+    // stream table on a camera that advertises high-resolution vendor stream configurations.
+    static bool needsHighResSession(
+            const common::helper::CameraMetadata& rawDeviceInfo,
+            const ::aidl::android::hardware::camera::device::StreamConfiguration& config);
+
+    // Returns true if |config| is a valid NORMAL_MODE output stream combination containing at
+    // least one exposed high-resolution stream (for CameraX / Aperture isSessionConfigurationSupported).
+    static bool isHighResStreamCombinationSupported(
+            const camera_metadata_t* rawDeviceInfo,
+            const ::aidl::android::hardware::camera::device::StreamConfiguration& config);
+
+    // Sets samsung.android.control.cameraClient to a Samsung Camera app value in |params|.
+    // Returns false if nothing had to be changed.
+    static bool patchSessionParams(common::helper::CameraMetadata* params);
+};
+
+}  // namespace implementation
+}  // namespace device
+}  // namespace camera
+}  // namespace hardware
+}  // namespace android

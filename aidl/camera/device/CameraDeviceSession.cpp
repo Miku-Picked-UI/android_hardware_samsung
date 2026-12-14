@@ -12,6 +12,9 @@
 #ifdef CAMERA_HIGH_FPS_VIDEO
 #include "SamsungHighFpsVideo.h"
 #endif
+#ifdef CAMERA_HIGH_RES_PHOTO
+#include "SamsungHighResPhoto.h"
+#endif
 
 #include <SamsungCameraModule.h>
 #include <aidl/android/hardware/camera/device/ErrorMsg.h>
@@ -897,18 +900,41 @@ ndk::ScopedAStatus CameraDeviceSession::configureStreams(
         convertFromAidl(in_requestedConfiguration.sessionParams, &paramBuffer);
     }
 
+#if defined(CAMERA_HIGH_FPS_VIDEO) || defined(CAMERA_HIGH_RES_PHOTO)
+    // Inject Samsung session parameters needed by the HAL for 60 fps video and/or full-resolution
+    // remosaic photo capture. Must stay alive until configure_streams returns.
+    ::android::hardware::camera::common::helper::CameraMetadata patchedParams;
+    bool patchedParamsLocked = false;
+    if (in_requestedConfiguration.operationMode ==
+            ::aidl::android::hardware::camera::device::StreamConfigurationMode::NORMAL_MODE) {
+        bool isHighFps = false;
 #ifdef CAMERA_HIGH_FPS_VIDEO
-    // Translate a high fps AE target range into the Samsung session parameters the HAL needs
-    // to leave its 30 fps sensor modes. Must stay alive until configure_streams returns.
-    ::android::hardware::camera::common::helper::CameraMetadata highFpsParams;
-    bool highFpsParamsLocked = false;
-    if (paramBuffer != nullptr &&
-        in_requestedConfiguration.operationMode ==
-                ::aidl::android::hardware::camera::device::StreamConfigurationMode::NORMAL_MODE) {
-        highFpsParams = paramBuffer;  // clones
-        if (SamsungHighFpsVideo::patchSessionParams(&highFpsParams)) {
-            paramBuffer = highFpsParams.getAndLock();
-            highFpsParamsLocked = true;
+        isHighFps = (paramBuffer != nullptr) &&
+                    SamsungHighFpsVideo::getHighFpsRange(paramBuffer, nullptr, nullptr);
+#endif
+        bool isHighRes = false;
+#ifdef CAMERA_HIGH_RES_PHOTO
+        isHighRes = SamsungHighResPhoto::needsHighResSession(mDeviceInfo, in_requestedConfiguration);
+#endif
+        if (isHighFps || isHighRes) {
+            if (paramBuffer != nullptr) {
+                patchedParams = paramBuffer;  // clones
+            }
+            bool changed = false;
+#ifdef CAMERA_HIGH_FPS_VIDEO
+            if (isHighFps && SamsungHighFpsVideo::patchSessionParams(&patchedParams)) {
+                changed = true;
+            }
+#endif
+#ifdef CAMERA_HIGH_RES_PHOTO
+            if (isHighRes && SamsungHighResPhoto::patchSessionParams(&patchedParams)) {
+                changed = true;
+            }
+#endif
+            if (changed) {
+                paramBuffer = patchedParams.getAndLock();
+                patchedParamsLocked = true;
+            }
         }
     }
 #endif
@@ -920,6 +946,11 @@ ndk::ScopedAStatus CameraDeviceSession::configureStreams(
     std::vector<camera3_stream_t*> streams;
     stream_list.session_parameters = paramBuffer;
     if (!preProcessConfigurationLocked(in_requestedConfiguration, &stream_list, &streams)) {
+#if defined(CAMERA_HIGH_FPS_VIDEO) || defined(CAMERA_HIGH_RES_PHOTO)
+        if (patchedParamsLocked) {
+            patchedParams.unlock(paramBuffer);
+        }
+#endif
         return fromStatus(Status::INTERNAL_ERROR);
     }
 
@@ -927,9 +958,9 @@ ndk::ScopedAStatus CameraDeviceSession::configureStreams(
     status_t ret = mDevice->ops->configure_streams(mDevice, &stream_list);
     ATRACE_END();
 
-#ifdef CAMERA_HIGH_FPS_VIDEO
-    if (highFpsParamsLocked) {
-        highFpsParams.unlock(paramBuffer);
+#if defined(CAMERA_HIGH_FPS_VIDEO) || defined(CAMERA_HIGH_RES_PHOTO)
+    if (patchedParamsLocked) {
+        patchedParams.unlock(paramBuffer);
     }
 #endif
 

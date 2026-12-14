@@ -17,11 +17,15 @@ cc_library_shared {
     }) + select(soong_config_variable("samsungCameraVars", "high_fps_video_client"), {
         any @ flag_val: ["-DCAMERA_HIGH_FPS_VIDEO_CLIENT=" + flag_val],
         default: [],
+    }) + select(soong_config_variable("samsungCameraVars", "high_res_photo"), {
+        true: ["-DCAMERA_HIGH_RES_PHOTO"],
+        default: [],
     }),
     srcs: [
         "CameraDevice.cpp",
         "CameraDeviceSession.cpp",
         "SamsungHighFpsVideo.cpp",
+        "SamsungHighResPhoto.cpp",
         "convert.cpp",
     ],
     shared_libs: [

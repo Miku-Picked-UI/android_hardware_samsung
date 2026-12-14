@@ -12,6 +12,9 @@
 #ifdef CAMERA_HIGH_FPS_VIDEO
 #include "SamsungHighFpsVideo.h"
 #endif
+#ifdef CAMERA_HIGH_RES_PHOTO
+#include "SamsungHighResPhoto.h"
+#endif
 
 #include <cutils/trace.h>
 
@@ -83,12 +86,18 @@ ndk::ScopedAStatus CameraDevice::getCameraCharacteristics(CameraMetadata* _aidl_
                 metadata.update(ANDROID_FLASH_INFO_STRENGTH_MAXIMUM_LEVEL, &torchStrengthLevels, 1);
             }
 
-#ifdef CAMERA_HIGH_FPS_VIDEO
+#if defined(CAMERA_HIGH_FPS_VIDEO) || defined(CAMERA_HIGH_RES_PHOTO)
             // The static metadata buffer is owned by the HAL and entries are added here, which
             // may reallocate it: patch a copy instead.
-            SamsungHighFpsVideo::init(mModule);
             common::helper::CameraMetadata patched(clone_camera_metadata(metadata.release()));
+#ifdef CAMERA_HIGH_FPS_VIDEO
+            SamsungHighFpsVideo::init(mModule);
             SamsungHighFpsVideo::patchCharacteristics(&patched);
+#endif
+#ifdef CAMERA_HIGH_RES_PHOTO
+            SamsungHighResPhoto::init(mModule);
+            SamsungHighResPhoto::patchCharacteristics(&patched);
+#endif
             const camera_metadata_t* patchedRaw = patched.getAndLock();
             convertToAidl(patchedRaw, _aidl_return);
             patched.unlock(patchedRaw);
@@ -260,6 +269,18 @@ ndk::ScopedAStatus CameraDevice::isStreamCombinationSupported(const StreamConfig
                 status = Status::OK;
                 break;
             case BAD_VALUE:
+#ifdef CAMERA_HIGH_RES_PHOTO
+                SamsungHighResPhoto::init(mModule);
+                {
+                    struct camera_info info;
+                    if (mModule->getCameraInfo(mCameraIdInt, &info) == OK &&
+                        info.static_camera_characteristics != nullptr &&
+                        SamsungHighResPhoto::isHighResStreamCombinationSupported(
+                                info.static_camera_characteristics, in_streams)) {
+                        *_aidl_return = true;
+                    }
+                }
+#endif
                 status = Status::OK;
                 break;
             case INVALID_OPERATION:
@@ -343,6 +364,9 @@ ndk::ScopedAStatus CameraDevice::open(const std::shared_ptr<ICameraDeviceCallbac
 
 #ifdef CAMERA_HIGH_FPS_VIDEO
         SamsungHighFpsVideo::init(mModule);
+#endif
+#ifdef CAMERA_HIGH_RES_PHOTO
+        SamsungHighResPhoto::init(mModule);
 #endif
 
         session = createSession(device, info.static_camera_characteristics, in_callback);
