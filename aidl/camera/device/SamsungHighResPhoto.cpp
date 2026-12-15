@@ -55,7 +55,6 @@ struct SamsungHighResTags {
     uint32_t availableFullPictureStreamConfigurations = 0;
     uint32_t availableTetraPictureStreamConfigurations = 0;
     uint32_t availableFullTetraPictureStreamConfigurations = 0;
-    uint32_t availableHighresRawStreamConfigurations = 0;
 };
 
 std::once_flag sInitFlag;
@@ -65,14 +64,10 @@ using StreamKey = std::tuple<int32_t, int32_t, int32_t>;
 
 struct HighResStreamInfo {
     int64_t maxBaseArea = 0;
-    bool supportsRaw16 = false;
     bool hasHighResBlob = false;
     int32_t maxHighResW = 0;
     int32_t maxHighResH = 0;
     int64_t maxHighResArea = 0;
-    int32_t maxHighResRawW = 0;
-    int32_t maxHighResRawH = 0;
-    int64_t maxHighResRawArea = 0;
     std::set<StreamKey> baseOutputs;
     std::set<StreamKey> highResOutputSet;
     std::vector<StreamKey> highResOutputs;
@@ -106,9 +101,6 @@ void collectHighResStreamsImpl(LookupFn&& lookup, HighResStreamInfo* out) {
         int32_t dir = existingConfigs.data.i32[i + 3];
         if (dir == ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT && w > 0 && h > 0) {
             out->baseOutputs.insert({format, w, h});
-            if (format == HAL_PIXEL_FORMAT_RAW16) {
-                out->supportsRaw16 = true;
-            }
             out->maxBaseArea = std::max(out->maxBaseArea, static_cast<int64_t>(w) * h);
         }
     }
@@ -123,7 +115,6 @@ void collectHighResStreamsImpl(LookupFn&& lookup, HighResStreamInfo* out) {
             sTags.availableFullPictureStreamConfigurations,
             sTags.availableTetraPictureStreamConfigurations,
             sTags.availableFullTetraPictureStreamConfigurations,
-            sTags.availableHighresRawStreamConfigurations,
     };
     for (uint32_t tag : vendorTags) {
         if (tag == 0) {
@@ -139,6 +130,10 @@ void collectHighResStreamsImpl(LookupFn&& lookup, HighResStreamInfo* out) {
             int32_t h = entry.data.i32[i + 2];
             int32_t dir = entry.data.i32[i + 3];
             int64_t area = static_cast<int64_t>(w) * h;
+            if (format == HAL_PIXEL_FORMAT_RAW16 || format == HAL_PIXEL_FORMAT_RAW10 ||
+                format == HAL_PIXEL_FORMAT_RAW12 || format == HAL_PIXEL_FORMAT_RAW_OPAQUE) {
+                continue;
+            }
             if (dir != ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT || w <= 0 || h <= 0 ||
                 area <= out->maxBaseArea) {
                 continue;
@@ -156,25 +151,6 @@ void collectHighResStreamsImpl(LookupFn&& lookup, HighResStreamInfo* out) {
                 out->highResOutputSet.insert(key);
                 out->highResOutputs.push_back(key);
             }
-            if (format == HAL_PIXEL_FORMAT_RAW16 && area > out->maxHighResRawArea) {
-                out->maxHighResRawArea = area;
-                out->maxHighResRawW = w;
-                out->maxHighResRawH = h;
-            }
-        }
-    }
-
-    if (out->supportsRaw16 && out->maxHighResW > 0 && out->maxHighResH > 0) {
-        StreamKey rawKey{HAL_PIXEL_FORMAT_RAW16, out->maxHighResW, out->maxHighResH};
-        if (seen.insert(rawKey).second) {
-            out->highResOutputSet.insert(rawKey);
-            out->highResOutputs.push_back(rawKey);
-        }
-        int64_t rawArea = static_cast<int64_t>(out->maxHighResW) * out->maxHighResH;
-        if (rawArea > out->maxHighResRawArea) {
-            out->maxHighResRawArea = rawArea;
-            out->maxHighResRawW = out->maxHighResW;
-            out->maxHighResRawH = out->maxHighResH;
         }
     }
 }
@@ -232,15 +208,12 @@ void SamsungHighResPhoto::init(const sp<common::helper::SamsungCameraModule>& mo
         findTag(ops, tags, "samsung.android.scaler",
                 "availableFullTetraPictureStreamConfigurations",
                 &t.availableFullTetraPictureStreamConfigurations);
-        findTag(ops, tags, "samsung.android.scaler", "availableHighresRawStreamConfigurations",
-                &t.availableHighresRawStreamConfigurations);
 
         t.valid = (t.cameraClient != 0) &&
                   (t.availablePictureStreamConfigurations != 0 ||
                    t.availableFullPictureStreamConfigurations != 0 ||
                    t.availableTetraPictureStreamConfigurations != 0 ||
-                   t.availableFullTetraPictureStreamConfigurations != 0 ||
-                   t.availableHighresRawStreamConfigurations != 0);
+                   t.availableFullTetraPictureStreamConfigurations != 0);
         if (!t.valid) {
             ALOGW("%s: Samsung high-res vendor tags not found, high-res photo disabled",
                   __FUNCTION__);
@@ -329,18 +302,6 @@ void SamsungHighResPhoto::patchCharacteristics(CameraMetadata* chars) {
         }
     }
 
-    int32_t newPixelArraySize[2] = {0, 0};
-    bool updatePixelArraySize = false;
-    if (info.maxHighResRawW > 0 && info.maxHighResRawH > 0) {
-        camera_metadata_ro_entry pixelArray = ro.find(ANDROID_SENSOR_INFO_PIXEL_ARRAY_SIZE);
-        if (pixelArray.count == 2 && (pixelArray.data.i32[0] < info.maxHighResRawW ||
-                                      pixelArray.data.i32[1] < info.maxHighResRawH)) {
-            newPixelArraySize[0] = info.maxHighResRawW;
-            newPixelArraySize[1] = info.maxHighResRawH;
-            updatePixelArraySize = true;
-        }
-    }
-
     chars->update(ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS, newConfigs.data(),
                   newConfigs.size());
     if (updateMinDurations) {
@@ -353,9 +314,6 @@ void SamsungHighResPhoto::patchCharacteristics(CameraMetadata* chars) {
     }
     if (updateJpegMaxSize) {
         chars->update(ANDROID_JPEG_MAX_SIZE, &minJpegMaxSize, 1);
-    }
-    if (updatePixelArraySize) {
-        chars->update(ANDROID_SENSOR_INFO_PIXEL_ARRAY_SIZE, newPixelArraySize, 2);
     }
 
     ALOGI("%s: exposed %zu high-res stream configs (max %dx%d)", __FUNCTION__,

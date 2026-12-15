@@ -24,9 +24,10 @@ namespace implementation {
  * ExynosCameraParameters::isSupportRemosaicCapture() enables remosaic capture.
  *
  * This helper:
- *  - exposes high-resolution output stream configurations from Samsung's Tetra/Highres vendor tags
- *    (plus a matching RAW16 size when RAW16 is supported by the camera) in standard
- *    StreamConfigurationMap characteristics,
+ *  - exposes high-resolution processed output stream configurations (e.g. BLOB/YUV) from
+ *    Samsung's Tetra/Highres vendor tags in standard StreamConfigurationMap characteristics,
+ *    intentionally excluding high-res RAW streams because Samsung's ExynosCamera HAL only runs
+ *    software remosaic on processed capture pipelines (not continuous ZSL RAW16),
  *  - detects when configureStreams requests an output stream larger than the base binned table
  *    and injects samsung.android.control.cameraClient = 1 for the HAL session.
  */
@@ -35,7 +36,7 @@ class SamsungHighResPhoto {
     // Resolves the Samsung vendor tags from the camera module. Safe to call multiple times.
     static void init(const sp<common::helper::SamsungCameraModule>& module);
 
-    // Adds the high-resolution picture/RAW configurations of the HAL to static characteristics.
+    // Adds the high-resolution processed picture configurations of the HAL to static characteristics.
     static void patchCharacteristics(common::helper::CameraMetadata* chars);
 
     // Returns true if |config| requests an output stream larger than the camera's base binned
