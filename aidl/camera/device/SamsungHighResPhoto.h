@@ -31,7 +31,9 @@ namespace implementation {
  *  - detects when configureStreams requests an output stream larger than the base binned table
  *    (or a RAW16 stream on a high-res camera, where cameraClient = 1 is required so
  *    ExynosCamera allocates full-size sensor Bayer DMA buffers) and injects
- *    samsung.android.control.cameraClient = 1 for the HAL session.
+ *    samsung.android.control.cameraClient = 1 for the HAL session; for RAW16-only sessions
+ *    (no >base high-res output stream), also injects samsung.android.control.shootingMode = 3
+ *    (Pro mode) so Samsung multi-frame CaptureTNR does not run on RAW streams.
  */
 class SamsungHighResPhoto {
   public:
@@ -43,10 +45,12 @@ class SamsungHighResPhoto {
 
     // Returns true if |config| requests an output stream larger than the camera's base binned
     // stream table (or a RAW16 stream) on a camera that advertises high-resolution vendor stream
-    // configurations.
+    // configurations. Sets |outRawOnly| (when non-null) to true if RAW16 was requested without any
+    // >base high-res output stream.
     static bool needsHighResSession(
             const common::helper::CameraMetadata& rawDeviceInfo,
-            const ::aidl::android::hardware::camera::device::StreamConfiguration& config);
+            const ::aidl::android::hardware::camera::device::StreamConfiguration& config,
+            bool* outRawOnly = nullptr);
 
     // Returns true if |config| is a valid NORMAL_MODE output stream combination containing at
     // least one exposed high-resolution stream (for CameraX / Aperture isSessionConfigurationSupported).
@@ -54,9 +58,10 @@ class SamsungHighResPhoto {
             const camera_metadata_t* rawDeviceInfo,
             const ::aidl::android::hardware::camera::device::StreamConfiguration& config);
 
-    // Sets samsung.android.control.cameraClient to a Samsung Camera app value in |params|.
+    // Sets samsung.android.control.cameraClient to a Samsung Camera app value in |params|, and
+    // sets samsung.android.control.shootingMode to Pro mode (3) when |isRawOnly| is true.
     // Returns false if nothing had to be changed.
-    static bool patchSessionParams(common::helper::CameraMetadata* params);
+    static bool patchSessionParams(common::helper::CameraMetadata* params, bool isRawOnly = false);
 };
 
 }  // namespace implementation

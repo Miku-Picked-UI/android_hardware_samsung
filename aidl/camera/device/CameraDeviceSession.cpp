@@ -913,8 +913,10 @@ ndk::ScopedAStatus CameraDeviceSession::configureStreams(
                     SamsungHighFpsVideo::getHighFpsRange(paramBuffer, nullptr, nullptr);
 #endif
         bool isHighRes = false;
+        [[maybe_unused]] bool isHighResRawOnly = false;
 #ifdef CAMERA_HIGH_RES_PHOTO
-        isHighRes = SamsungHighResPhoto::needsHighResSession(mDeviceInfo, in_requestedConfiguration);
+        isHighRes = SamsungHighResPhoto::needsHighResSession(
+                mDeviceInfo, in_requestedConfiguration, &isHighResRawOnly);
 #endif
         if (isHighFps || isHighRes) {
             if (paramBuffer != nullptr) {
@@ -927,7 +929,8 @@ ndk::ScopedAStatus CameraDeviceSession::configureStreams(
             }
 #endif
 #ifdef CAMERA_HIGH_RES_PHOTO
-            if (isHighRes && SamsungHighResPhoto::patchSessionParams(&patchedParams)) {
+            if (isHighRes &&
+                SamsungHighResPhoto::patchSessionParams(&patchedParams, isHighResRawOnly)) {
                 changed = true;
             }
 #endif

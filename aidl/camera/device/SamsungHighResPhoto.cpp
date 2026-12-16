@@ -47,10 +47,12 @@ constexpr int64_t kHighResMinFrameDurationNs = 50000000LL;  // 20 fps per GW2 64
 constexpr int64_t kHighResBlobStallDurationNs = 50000000LL;
 constexpr int64_t kMaxHighResJpegBufferSize = 48LL * 1024 * 1024;
 constexpr size_t kMaxHighResStreamCount = 3;
+constexpr int32_t kProShootingMode = 3;
 
 struct SamsungHighResTags {
     bool valid = false;
     uint32_t cameraClient = 0;
+    uint32_t shootingMode = 0;
     uint32_t availablePictureStreamConfigurations = 0;
     uint32_t availableFullPictureStreamConfigurations = 0;
     uint32_t availableTetraPictureStreamConfigurations = 0;
@@ -199,6 +201,7 @@ void SamsungHighResPhoto::init(const sp<common::helper::SamsungCameraModule>& mo
 
         SamsungHighResTags t;
         findTag(ops, tags, "samsung.android.control", "cameraClient", &t.cameraClient);
+        findTag(ops, tags, "samsung.android.control", "shootingMode", &t.shootingMode);
         findTag(ops, tags, "samsung.android.scaler", "availablePictureStreamConfigurations",
                 &t.availablePictureStreamConfigurations);
         findTag(ops, tags, "samsung.android.scaler", "availableFullPictureStreamConfigurations",
@@ -321,7 +324,11 @@ void SamsungHighResPhoto::patchCharacteristics(CameraMetadata* chars) {
 }
 
 bool SamsungHighResPhoto::needsHighResSession(const CameraMetadata& rawDeviceInfo,
-                                              const StreamConfiguration& config) {
+                                              const StreamConfiguration& config,
+                                              bool* outRawOnly) {
+    if (outRawOnly != nullptr) {
+        *outRawOnly = false;
+    }
     if (!sTags.valid) {
         return false;
     }
@@ -332,17 +339,28 @@ bool SamsungHighResPhoto::needsHighResSession(const CameraMetadata& rawDeviceInf
         return false;
     }
 
+    bool hasHighRes = false;
+    bool hasRaw16 = false;
     for (const auto& stream : config.streams) {
-        if (stream.streamType == StreamType::OUTPUT && stream.width > 0 && stream.height > 0 &&
-            (static_cast<int64_t>(stream.width) * stream.height > info.maxBaseArea ||
-             // High-res/remosaic sensors (e.g. S5KGW2) run binned 4864x3648 in hardware, but with
-             // cameraClient=0 ExynosCamera::m_setBuffers() allocates FLITE_BUF for the cropped
-             // 3rd-party size (4624x3468), failing VIDIOC_QBUF on RAW16 sessions.
-             static_cast<int32_t>(stream.format) == HAL_PIXEL_FORMAT_RAW16)) {
-            return true;
+        if (stream.streamType == StreamType::OUTPUT && stream.width > 0 && stream.height > 0) {
+            if (static_cast<int64_t>(stream.width) * stream.height > info.maxBaseArea) {
+                hasHighRes = true;
+            }
+            // High-res/remosaic sensors (e.g. S5KGW2) run binned 4864x3648 in hardware, but with
+            // cameraClient=0 ExynosCamera::m_setBuffers() allocates FLITE_BUF for the cropped
+            // 3rd-party size (4624x3468), failing VIDIOC_QBUF on RAW16 sessions.
+            if (static_cast<int32_t>(stream.format) == HAL_PIXEL_FORMAT_RAW16) {
+                hasRaw16 = true;
+            }
         }
     }
-    return false;
+    if (!hasHighRes && !hasRaw16) {
+        return false;
+    }
+    if (outRawOnly != nullptr) {
+        *outRawOnly = (!hasHighRes && hasRaw16);
+    }
+    return true;
 }
 
 bool SamsungHighResPhoto::isHighResStreamCombinationSupported(const camera_metadata_t* rawDeviceInfo,
@@ -374,24 +392,42 @@ bool SamsungHighResPhoto::isHighResStreamCombinationSupported(const camera_metad
     return hasHighResStream;
 }
 
-bool SamsungHighResPhoto::patchSessionParams(CameraMetadata* params) {
+bool SamsungHighResPhoto::patchSessionParams(CameraMetadata* params, bool isRawOnly) {
     if (params == nullptr || !sTags.valid) {
+        return false;
+    }
+
+    bool needClient = true;
+    bool needShootingMode = isRawOnly && (sTags.shootingMode != 0);
+    if (!params->isEmpty()) {
+        const CameraMetadata& ro = *params;
+        camera_metadata_ro_entry clientEntry = ro.find(sTags.cameraClient);
+        if (clientEntry.count > 0 &&
+            (clientEntry.data.i32[0] == 1 || clientEntry.data.i32[0] == 5)) {
+            needClient = false;
+        }
+        if (needShootingMode && ro.find(sTags.shootingMode).count > 0) {
+            needShootingMode = false;
+        }
+    }
+    if (!needClient && !needShootingMode) {
         return false;
     }
 
     if (params->isEmpty()) {
         params->acquire(allocate_camera_metadata(4, 64));
-    } else {
-        camera_metadata_ro_entry entry =
-                static_cast<const CameraMetadata&>(*params).find(sTags.cameraClient);
-        if (entry.count > 0 && (entry.data.i32[0] == 1 || entry.data.i32[0] == 5)) {
-            return false;
-        }
     }
 
-    int32_t client = CAMERA_HIGH_RES_PHOTO_CLIENT;
-    params->update(sTags.cameraClient, &client, 1);
-    ALOGI("%s: high-res photo session, cameraClient %d", __FUNCTION__, client);
+    if (needClient) {
+        int32_t client = CAMERA_HIGH_RES_PHOTO_CLIENT;
+        params->update(sTags.cameraClient, &client, 1);
+    }
+    if (needShootingMode) {
+        int32_t mode = kProShootingMode;
+        params->update(sTags.shootingMode, &mode, 1);
+    }
+    ALOGI("%s: high-res photo session (cameraClient=%s, shootingMode=%s)", __FUNCTION__,
+          needClient ? "1" : "unchanged", needShootingMode ? "3" : "unchanged");
     return true;
 }
 
