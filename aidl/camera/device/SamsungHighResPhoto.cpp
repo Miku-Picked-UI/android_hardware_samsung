@@ -47,7 +47,10 @@ constexpr int64_t kHighResMinFrameDurationNs = 50000000LL;  // 20 fps per GW2 64
 constexpr int64_t kHighResBlobStallDurationNs = 50000000LL;
 constexpr int64_t kMaxHighResJpegBufferSize = 48LL * 1024 * 1024;
 constexpr size_t kMaxHighResStreamCount = 3;
-constexpr int32_t kProShootingMode = 3;
+// In libexynoscamera3.so: shootingMode > 0x27 disables multi-frame CaptureTNR, > 0x26 skips
+// PersonalImprint (which deadlocks if libPersonal_interface.so is missing), and > 0x2b avoids
+// 38..43 night/supernight RAW pipe checks and setShootingMode() scene overrides.
+constexpr int32_t kRawOnlyShootingMode = 44;
 
 struct SamsungHighResTags {
     bool valid = false;
@@ -423,11 +426,11 @@ bool SamsungHighResPhoto::patchSessionParams(CameraMetadata* params, bool isRawO
         params->update(sTags.cameraClient, &client, 1);
     }
     if (needShootingMode) {
-        int32_t mode = kProShootingMode;
+        int32_t mode = kRawOnlyShootingMode;
         params->update(sTags.shootingMode, &mode, 1);
     }
     ALOGI("%s: high-res photo session (cameraClient=%s, shootingMode=%s)", __FUNCTION__,
-          needClient ? "1" : "unchanged", needShootingMode ? "3" : "unchanged");
+          needClient ? "1" : "unchanged", needShootingMode ? "44" : "unchanged");
     return true;
 }
 
