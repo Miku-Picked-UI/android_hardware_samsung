@@ -334,7 +334,11 @@ bool SamsungHighResPhoto::needsHighResSession(const CameraMetadata& rawDeviceInf
 
     for (const auto& stream : config.streams) {
         if (stream.streamType == StreamType::OUTPUT && stream.width > 0 && stream.height > 0 &&
-            static_cast<int64_t>(stream.width) * stream.height > info.maxBaseArea) {
+            (static_cast<int64_t>(stream.width) * stream.height > info.maxBaseArea ||
+             // High-res/remosaic sensors (e.g. S5KGW2) run binned 4864x3648 in hardware, but with
+             // cameraClient=0 ExynosCamera::m_setBuffers() allocates FLITE_BUF for the cropped
+             // 3rd-party size (4624x3468), failing VIDIOC_QBUF on RAW16 sessions.
+             static_cast<int32_t>(stream.format) == HAL_PIXEL_FORMAT_RAW16)) {
             return true;
         }
     }

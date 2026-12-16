@@ -29,7 +29,9 @@ namespace implementation {
  *    intentionally excluding high-res RAW streams because Samsung's ExynosCamera HAL only runs
  *    software remosaic on processed capture pipelines (not continuous ZSL RAW16),
  *  - detects when configureStreams requests an output stream larger than the base binned table
- *    and injects samsung.android.control.cameraClient = 1 for the HAL session.
+ *    (or a RAW16 stream on a high-res camera, where cameraClient = 1 is required so
+ *    ExynosCamera allocates full-size sensor Bayer DMA buffers) and injects
+ *    samsung.android.control.cameraClient = 1 for the HAL session.
  */
 class SamsungHighResPhoto {
   public:
@@ -40,7 +42,8 @@ class SamsungHighResPhoto {
     static void patchCharacteristics(common::helper::CameraMetadata* chars);
 
     // Returns true if |config| requests an output stream larger than the camera's base binned
-    // stream table on a camera that advertises high-resolution vendor stream configurations.
+    // stream table (or a RAW16 stream) on a camera that advertises high-resolution vendor stream
+    // configurations.
     static bool needsHighResSession(
             const common::helper::CameraMetadata& rawDeviceInfo,
             const ::aidl::android::hardware::camera::device::StreamConfiguration& config);
