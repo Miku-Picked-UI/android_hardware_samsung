@@ -905,12 +905,19 @@ ndk::ScopedAStatus CameraDeviceSession::configureStreams(
     // remosaic photo capture. Must stay alive until configure_streams returns.
     ::android::hardware::camera::common::helper::CameraMetadata patchedParams;
     bool patchedParamsLocked = false;
+#ifdef CAMERA_HIGH_FPS_VIDEO
+    bool syncHighFpsVendorZoom = false;
+#endif
     if (in_requestedConfiguration.operationMode ==
             ::aidl::android::hardware::camera::device::StreamConfigurationMode::NORMAL_MODE) {
         bool isHighFps = false;
 #ifdef CAMERA_HIGH_FPS_VIDEO
+        int32_t highFpsMax = 0;
         isHighFps = (paramBuffer != nullptr) &&
-                    SamsungHighFpsVideo::getHighFpsRange(paramBuffer, nullptr, nullptr);
+                    SamsungHighFpsVideo::getHighFpsRange(paramBuffer, nullptr, &highFpsMax);
+        syncHighFpsVendorZoom =
+                isHighFps &&
+                SamsungHighFpsVideo::needsVendorZoomSync(in_requestedConfiguration, highFpsMax);
 #endif
         bool isHighRes = false;
         [[maybe_unused]] bool isHighResRawOnly = false;
@@ -971,6 +978,12 @@ ndk::ScopedAStatus CameraDeviceSession::configureStreams(
     // the corresponding resources of the deleted streams.
     if (ret == OK) {
         postProcessConfigurationLocked(in_requestedConfiguration);
+#ifdef CAMERA_HIGH_FPS_VIDEO
+        mSyncHighFpsVendorZoom = syncHighFpsVendorZoom;
+        mHighFpsZoomScale = syncHighFpsVendorZoom
+                ? SamsungHighFpsVideo::getUhd60ZoomScale(mDeviceInfo)
+                : 1.0f;
+#endif
     } else {
         postProcessConfigurationFailureLocked(in_requestedConfiguration);
     }
@@ -1301,6 +1314,7 @@ Status CameraDeviceSession::processOneCaptureRequest(const CaptureRequest& reque
     std::vector<camera3_stream_buffer_t> outHalBufs;
     outHalBufs.resize(numOutputBufs);
     bool aeCancelTriggerNeeded = false;
+    bool settingsOverridden = false;
     ::android::hardware::camera::common::helper::CameraMetadata settingsOverride;
     {
         Mutex::Autolock _l(mInflightLock);
@@ -1334,8 +1348,22 @@ Status CameraDeviceSession::processOneCaptureRequest(const CaptureRequest& reque
                 halRequest, &settingsOverride /*out*/, &triggerOverride /*out*/);
         if (aeCancelTriggerNeeded) {
             mInflightAETriggerOverrides[halRequest.frame_number] = triggerOverride;
-            halRequest.settings = settingsOverride.getAndLock();
+            settingsOverridden = true;
         }
+    }
+#ifdef CAMERA_HIGH_FPS_VIDEO
+    if (mSyncHighFpsVendorZoom && halRequest.settings != nullptr) {
+        if (!settingsOverridden) {
+            settingsOverride = halRequest.settings;  // clones
+        }
+        if (SamsungHighFpsVideo::patchRequestSettings(mDeviceInfo, mHighFpsZoomScale,
+                                                      &settingsOverride)) {
+            settingsOverridden = true;
+        }
+    }
+#endif
+    if (settingsOverridden) {
+        halRequest.settings = settingsOverride.getAndLock();
     }
 
     std::vector<const char*> physicalCameraIds;
@@ -1390,7 +1418,7 @@ Status CameraDeviceSession::processOneCaptureRequest(const CaptureRequest& reque
     ATRACE_BEGIN("camera3->process_capture_request");
     status_t ret = mDevice->ops->process_capture_request(mDevice, &halRequest);
     ATRACE_END();
-    if (aeCancelTriggerNeeded) {
+    if (settingsOverridden) {
         settingsOverride.unlock(halRequest.settings);
     }
     if (ret != OK) {

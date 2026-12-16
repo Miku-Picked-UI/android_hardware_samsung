@@ -7,6 +7,7 @@
 
 #include <CameraMetadata.h>
 #include <SamsungCameraModule.h>
+#include <aidl/android/hardware/camera/device/StreamConfiguration.h>
 #include <system/camera_metadata.h>
 
 namespace android {
@@ -28,7 +29,9 @@ namespace implementation {
  *    fixes the matching minimum frame durations,
  *  - makes CONTROL_AE_TARGET_FPS_RANGE a session key so the framework hands it to
  *    configure_streams (and reconfigures when an app switches between 30 and 60 fps),
- *  - translates a high fps session range into the Samsung session parameters the HAL expects.
+ *  - translates a high fps session range into the Samsung session parameters the HAL expects,
+ *  - syncs samsung.android.scaler.zoomRatio from crop/zoom controls in UHD60 sessions where the
+ *    Samsung HAL ignores ANDROID_SCALER_CROP_REGION.
  */
 class SamsungHighFpsVideo {
   public:
@@ -50,6 +53,23 @@ class SamsungHighFpsVideo {
     // effective high fps range.
     static bool isReconfigurationRequired(const camera_metadata_t* oldParams,
                                           const camera_metadata_t* newParams);
+
+    // Returns true if |config| at |maxFps| configures a UHD >=60 fps session where the Samsung
+    // HAL ignores ANDROID_SCALER_CROP_REGION and reads samsung.android.scaler.zoomRatio instead.
+    static bool needsVendorZoomSync(
+            const ::aidl::android::hardware::camera::device::StreamConfiguration& config,
+            int32_t maxFps);
+
+    // Returns the multiplier converting effective zoom (from active array / crop region) into
+    // samsung.android.scaler.zoomRatio for UHD60 sessions (availableMinDigitalZoomList[6], e.g.
+    // 0.5 on ultrawide, 1.0 elsewhere).
+    static float getUhd60ZoomScale(const common::helper::CameraMetadata& chars);
+
+    // Updates samsung.android.scaler.zoomRatio in |requestSettings| from
+    // ANDROID_SCALER_CROP_REGION and ANDROID_CONTROL_ZOOM_RATIO scaled by |zoomScale|.
+    // Returns true if |requestSettings| was modified.
+    static bool patchRequestSettings(const common::helper::CameraMetadata& chars, float zoomScale,
+                                     common::helper::CameraMetadata* requestSettings);
 };
 
 }  // namespace implementation

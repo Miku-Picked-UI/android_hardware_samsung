@@ -340,6 +340,11 @@ class CameraDeviceSession : public BnCameraDeviceSession, protected camera3_call
 
     std::vector<int> mVideoStreamIds;
 
+#ifdef CAMERA_HIGH_FPS_VIDEO
+    bool mSyncHighFpsVendorZoom = false;
+    float mHighFpsZoomScale = 1.0f;
+#endif
+
     bool initialize();
 
     static bool shouldFreeBufEarly();

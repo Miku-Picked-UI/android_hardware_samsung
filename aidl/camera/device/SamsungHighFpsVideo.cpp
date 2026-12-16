@@ -7,11 +7,13 @@
 
 #include "SamsungHighFpsVideo.h"
 
+#include <aidl/android/hardware/camera/device/StreamType.h>
 #include <log/log.h>
 #include <system/camera_vendor_tags.h>
 #include <system/graphics-base.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 #include <set>
@@ -32,6 +34,8 @@ namespace camera {
 namespace device {
 namespace implementation {
 
+using ::aidl::android::hardware::camera::device::StreamConfiguration;
+using ::aidl::android::hardware::camera::device::StreamType;
 using common::helper::CameraMetadata;
 
 namespace {
@@ -41,14 +45,20 @@ constexpr size_t kVideoConfigStride = 6;
 // The HAL validates ranges with a maximum in [31, 119]; 120 fps and above is high speed video.
 constexpr int32_t kMinHighFps = 31;
 constexpr int32_t kMaxHighFps = 119;
+constexpr int32_t kMinUhd60Fps = 60;
+constexpr int32_t kUhdMinWidth = 3840;
+constexpr int32_t kUhdMinHeight = 1644;
+constexpr size_t kUhd60MinZoomIndex = 6;
 constexpr int64_t kNsPerSec = 1000000000LL;
 
 struct SamsungTags {
     bool valid = false;
     uint32_t availableVideoConfigurations = 0;
+    uint32_t availableMinDigitalZoomList = 0;
     uint32_t cameraClient = 0;
     uint32_t recordingMaxFps = 0;
     uint32_t recordingMinFps = 0;
+    uint32_t scalerZoomRatio = 0;
 };
 
 std::once_flag sInitFlag;
@@ -131,6 +141,10 @@ void SamsungHighFpsVideo::init(const sp<common::helper::SamsungCameraModule>& mo
             ALOGW("%s: Samsung video vendor tags not found, high fps video disabled", __FUNCTION__);
             return;
         }
+        // Optional tags used for UHD60 vendor zoom sync; HALs without them keep working.
+        findTag(ops, tags, "samsung.android.scaler", "availableMinDigitalZoomList",
+                &t.availableMinDigitalZoomList);
+        findTag(ops, tags, "samsung.android.scaler", "zoomRatio", &t.scalerZoomRatio);
         sTags = t;
     });
 }
@@ -294,6 +308,81 @@ bool SamsungHighFpsVideo::isReconfigurationRequired(const camera_metadata_t* old
         return true;
     }
     return oldHigh && (oldMin != newMin || oldMax != newMax);
+}
+
+bool SamsungHighFpsVideo::needsVendorZoomSync(const StreamConfiguration& config, int32_t maxFps) {
+    if (!sTags.valid || sTags.scalerZoomRatio == 0 || maxFps < kMinUhd60Fps) {
+        return false;
+    }
+
+    for (const auto& stream : config.streams) {
+        if (stream.streamType != StreamType::OUTPUT ||
+            static_cast<int32_t>(stream.format) == HAL_PIXEL_FORMAT_BLOB) {
+            continue;
+        }
+        int32_t w = std::max(stream.width, stream.height);
+        int32_t h = std::min(stream.width, stream.height);
+        if (w >= kUhdMinWidth && h >= kUhdMinHeight) {
+            return true;
+        }
+    }
+    return false;
+}
+
+float SamsungHighFpsVideo::getUhd60ZoomScale(const CameraMetadata& chars) {
+    if (sTags.availableMinDigitalZoomList == 0) {
+        return 1.0f;
+    }
+    camera_metadata_ro_entry entry = chars.find(sTags.availableMinDigitalZoomList);
+    if (entry.count > kUhd60MinZoomIndex && entry.type == TYPE_FLOAT) {
+        float scale = entry.data.f[kUhd60MinZoomIndex];
+        if (std::isfinite(scale) && scale > 0.0f) {
+            return scale;
+        }
+    }
+    return 1.0f;
+}
+
+bool SamsungHighFpsVideo::patchRequestSettings(const CameraMetadata& chars, float zoomScale,
+                                               CameraMetadata* requestSettings) {
+    if (requestSettings == nullptr || sTags.scalerZoomRatio == 0 || !std::isfinite(zoomScale) ||
+        zoomScale <= 0.0f) {
+        return false;
+    }
+
+    float cropZoom = 1.0f;
+    camera_metadata_ro_entry crop = requestSettings->find(ANDROID_SCALER_CROP_REGION);
+    camera_metadata_ro_entry active = chars.find(ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+    if (crop.count >= 4 && active.count >= 4) {
+        int32_t activeW = active.data.i32[2];
+        int32_t activeH = active.data.i32[3];
+        int32_t cropW = crop.data.i32[2];
+        int32_t cropH = crop.data.i32[3];
+        if (activeW > 0 && activeH > 0 && cropW > 0 && cropH > 0) {
+            cropZoom = std::min(static_cast<float>(activeW) / static_cast<float>(cropW),
+                                static_cast<float>(activeH) / static_cast<float>(cropH));
+            if (cropZoom < 1.0f) {
+                cropZoom = 1.0f;
+            }
+        }
+    }
+
+    float controlZoom = 1.0f;
+    camera_metadata_ro_entry zoomEntry = requestSettings->find(ANDROID_CONTROL_ZOOM_RATIO);
+    if (zoomEntry.count >= 1 && zoomEntry.type == TYPE_FLOAT) {
+        float z = zoomEntry.data.f[0];
+        if (std::isfinite(z) && z > 0.0f) {
+            controlZoom = z;
+        }
+    }
+
+    float vendorZoom = cropZoom * controlZoom * zoomScale;
+    camera_metadata_ro_entry existing = requestSettings->find(sTags.scalerZoomRatio);
+    if (existing.count == 1 && existing.type == TYPE_FLOAT && existing.data.f[0] == vendorZoom) {
+        return false;
+    }
+
+    return requestSettings->update(sTags.scalerZoomRatio, &vendorZoom, 1) == 0;
 }
 
 }  // namespace implementation
