@@ -351,7 +351,7 @@ bool SamsungHighFpsVideo::patchRequestSettings(const CameraMetadata& chars, floa
     }
 
     float cropZoom = 1.0f;
-    camera_metadata_ro_entry crop = requestSettings->find(ANDROID_SCALER_CROP_REGION);
+    camera_metadata_entry crop = requestSettings->find(ANDROID_SCALER_CROP_REGION);
     camera_metadata_ro_entry active = chars.find(ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE);
     if (crop.count >= 4 && active.count >= 4) {
         int32_t activeW = active.data.i32[2];
@@ -368,7 +368,7 @@ bool SamsungHighFpsVideo::patchRequestSettings(const CameraMetadata& chars, floa
     }
 
     float controlZoom = 1.0f;
-    camera_metadata_ro_entry zoomEntry = requestSettings->find(ANDROID_CONTROL_ZOOM_RATIO);
+    camera_metadata_entry zoomEntry = requestSettings->find(ANDROID_CONTROL_ZOOM_RATIO);
     if (zoomEntry.count >= 1 && zoomEntry.type == TYPE_FLOAT) {
         float z = zoomEntry.data.f[0];
         if (std::isfinite(z) && z > 0.0f) {
@@ -377,7 +377,7 @@ bool SamsungHighFpsVideo::patchRequestSettings(const CameraMetadata& chars, floa
     }
 
     float vendorZoom = cropZoom * controlZoom * zoomScale;
-    camera_metadata_ro_entry existing = requestSettings->find(sTags.scalerZoomRatio);
+    camera_metadata_entry existing = requestSettings->find(sTags.scalerZoomRatio);
     if (existing.count == 1 && existing.type == TYPE_FLOAT && existing.data.f[0] == vendorZoom) {
         return false;
     }
