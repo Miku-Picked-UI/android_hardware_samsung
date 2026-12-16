@@ -344,6 +344,9 @@ class CameraDeviceSession : public BnCameraDeviceSession, protected camera3_call
     bool mSyncHighFpsVendorZoom = false;
     float mHighFpsZoomScale = 1.0f;
 #endif
+#ifdef CAMERA_HIGH_RES_PHOTO
+    bool mClampHighResExposure = false;
+#endif
 
     bool initialize();
 

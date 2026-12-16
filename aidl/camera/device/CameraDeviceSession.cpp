@@ -908,6 +908,9 @@ ndk::ScopedAStatus CameraDeviceSession::configureStreams(
 #ifdef CAMERA_HIGH_FPS_VIDEO
     bool syncHighFpsVendorZoom = false;
 #endif
+#ifdef CAMERA_HIGH_RES_PHOTO
+    bool clampHighResExposure = false;
+#endif
     if (in_requestedConfiguration.operationMode ==
             ::aidl::android::hardware::camera::device::StreamConfigurationMode::NORMAL_MODE) {
         bool isHighFps = false;
@@ -924,6 +927,7 @@ ndk::ScopedAStatus CameraDeviceSession::configureStreams(
 #ifdef CAMERA_HIGH_RES_PHOTO
         isHighRes = SamsungHighResPhoto::needsHighResSession(
                 mDeviceInfo, in_requestedConfiguration, &isHighResRawOnly);
+        clampHighResExposure = isHighRes;
 #endif
         if (isHighFps || isHighRes) {
             if (paramBuffer != nullptr) {
@@ -983,6 +987,9 @@ ndk::ScopedAStatus CameraDeviceSession::configureStreams(
         mHighFpsZoomScale = syncHighFpsVendorZoom
                 ? SamsungHighFpsVideo::getUhd60ZoomScale(mDeviceInfo)
                 : 1.0f;
+#endif
+#ifdef CAMERA_HIGH_RES_PHOTO
+        mClampHighResExposure = clampHighResExposure;
 #endif
     } else {
         postProcessConfigurationFailureLocked(in_requestedConfiguration);
@@ -1358,6 +1365,16 @@ Status CameraDeviceSession::processOneCaptureRequest(const CaptureRequest& reque
         }
         if (SamsungHighFpsVideo::patchRequestSettings(mDeviceInfo, mHighFpsZoomScale,
                                                       &settingsOverride)) {
+            settingsOverridden = true;
+        }
+    }
+#endif
+#ifdef CAMERA_HIGH_RES_PHOTO
+    if (mClampHighResExposure && halRequest.settings != nullptr) {
+        if (!settingsOverridden) {
+            settingsOverride = halRequest.settings;  // clones
+        }
+        if (SamsungHighResPhoto::patchRequestSettings(mDeviceInfo, &settingsOverride)) {
             settingsOverridden = true;
         }
     }

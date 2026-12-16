@@ -34,7 +34,10 @@ namespace implementation {
  *    samsung.android.control.cameraClient = 1 for the HAL session; for RAW16-only sessions
  *    (no >base high-res output stream), also injects samsung.android.control.shootingMode = 44
  *    so Samsung multi-frame CaptureTNR is disabled without triggering PersonalImprint or
- *    night/supernight RAW overrides.
+ *    night/supernight RAW overrides,
+ *  - clamps ANDROID_SENSOR_EXPOSURE_TIME on high-res sessions (<= 100 ms / exposureTimeRange max)
+ *    so Samsung's Pro-mode >100 ms long-exposure Bayer wait loop (m_selectBayer_tn) does not stall
+ *    non-Pro captures when apps request longer exposures.
  */
 class SamsungHighResPhoto {
   public:
@@ -63,6 +66,13 @@ class SamsungHighResPhoto {
     // sets samsung.android.control.shootingMode to 44 when |isRawOnly| is true.
     // Returns false if nothing had to be changed.
     static bool patchSessionParams(common::helper::CameraMetadata* params, bool isRawOnly = false);
+
+    // Clamps ANDROID_SENSOR_EXPOSURE_TIME in |requestSettings| to the camera's standard
+    // exposureTimeRange max (capped at 100 ms) so libexynoscamera3 does not enter its
+    // >100 ms Samsung Pro long-exposure wait loop on non-Pro high-res sessions.
+    // Returns true if |requestSettings| was modified.
+    static bool patchRequestSettings(const common::helper::CameraMetadata& chars,
+                                     common::helper::CameraMetadata* requestSettings);
 };
 
 }  // namespace implementation

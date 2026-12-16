@@ -51,6 +51,9 @@ constexpr size_t kMaxHighResStreamCount = 3;
 // PersonalImprint (which deadlocks if libPersonal_interface.so is missing), and > 0x2b avoids
 // 38..43 night/supernight RAW pipe checks and setShootingMode() scene overrides.
 constexpr int32_t kRawOnlyShootingMode = 44;
+// Samsung's m_vendorUpdateExposureTime/m_selectBayer_tn enter a long-exposure Bayer match loop
+// when cameraClient=1 and exposure exceeds 100 ms (100000 us / 0x05f5e100 ns).
+constexpr int64_t kMaxNonProExposureTimeNs = 100000000LL;
 
 struct SamsungHighResTags {
     bool valid = false;
@@ -432,6 +435,30 @@ bool SamsungHighResPhoto::patchSessionParams(CameraMetadata* params, bool isRawO
     ALOGI("%s: high-res photo session (cameraClient=%s, shootingMode=%s)", __FUNCTION__,
           needClient ? "1" : "unchanged", needShootingMode ? "44" : "unchanged");
     return true;
+}
+
+bool SamsungHighResPhoto::patchRequestSettings(const CameraMetadata& chars,
+                                               CameraMetadata* requestSettings) {
+    if (requestSettings == nullptr) {
+        return false;
+    }
+
+    camera_metadata_entry expEntry = requestSettings->find(ANDROID_SENSOR_EXPOSURE_TIME);
+    if (expEntry.count < 1 || expEntry.type != TYPE_INT64) {
+        return false;
+    }
+
+    int64_t maxExpNs = kMaxNonProExposureTimeNs;
+    camera_metadata_ro_entry range = chars.find(ANDROID_SENSOR_INFO_EXPOSURE_TIME_RANGE);
+    if (range.count >= 2 && range.type == TYPE_INT64 && range.data.i64[1] > 0) {
+        maxExpNs = std::min(maxExpNs, range.data.i64[1]);
+    }
+
+    if (expEntry.data.i64[0] <= maxExpNs) {
+        return false;
+    }
+
+    return requestSettings->update(ANDROID_SENSOR_EXPOSURE_TIME, &maxExpNs, 1) == 0;
 }
 
 }  // namespace implementation
