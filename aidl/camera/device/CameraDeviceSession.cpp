@@ -908,9 +908,10 @@ ndk::ScopedAStatus CameraDeviceSession::configureStreams(
         convertFromAidl(in_requestedConfiguration.sessionParams, &paramBuffer);
     }
 
-#if defined(CAMERA_HIGH_FPS_VIDEO) || defined(CAMERA_HIGH_RES_PHOTO)
-    // Inject Samsung session parameters needed by the HAL for 60 fps video and/or full-resolution
-    // remosaic photo capture. Must stay alive until configure_streams returns.
+#if defined(CAMERA_HIGH_FPS_VIDEO) || defined(CAMERA_HIGH_RES_PHOTO) || defined(CAMERA_LOGICAL_ZOOM)
+    // Inject Samsung session parameters needed by the HAL for 60 fps video, full-resolution
+    // remosaic photo capture, and/or logical multi-camera zoom. Must stay alive until
+    // configure_streams returns.
     ::android::hardware::camera::common::helper::CameraMetadata patchedParams;
     bool patchedParamsLocked = false;
 #ifdef CAMERA_HIGH_FPS_VIDEO
@@ -937,7 +938,11 @@ ndk::ScopedAStatus CameraDeviceSession::configureStreams(
                 mDeviceInfo, in_requestedConfiguration, &isHighResRawOnly);
         clampHighResExposure = isHighRes;
 #endif
-        if (isHighFps || isHighRes) {
+        bool isLogicalZoom = false;
+#ifdef CAMERA_LOGICAL_ZOOM
+        isLogicalZoom = mLogicalZoomEnabled;
+#endif
+        if (isHighFps || isHighRes || isLogicalZoom) {
             if (paramBuffer != nullptr) {
                 patchedParams = paramBuffer;  // clones
             }
@@ -950,6 +955,11 @@ ndk::ScopedAStatus CameraDeviceSession::configureStreams(
 #ifdef CAMERA_HIGH_RES_PHOTO
             if (isHighRes &&
                 SamsungHighResPhoto::patchSessionParams(&patchedParams, isHighResRawOnly)) {
+                changed = true;
+            }
+#endif
+#ifdef CAMERA_LOGICAL_ZOOM
+            if (isLogicalZoom && SamsungLogicalZoom::patchSessionParams(&patchedParams)) {
                 changed = true;
             }
 #endif
@@ -968,7 +978,7 @@ ndk::ScopedAStatus CameraDeviceSession::configureStreams(
     std::vector<camera3_stream_t*> streams;
     stream_list.session_parameters = paramBuffer;
     if (!preProcessConfigurationLocked(in_requestedConfiguration, &stream_list, &streams)) {
-#if defined(CAMERA_HIGH_FPS_VIDEO) || defined(CAMERA_HIGH_RES_PHOTO)
+#if defined(CAMERA_HIGH_FPS_VIDEO) || defined(CAMERA_HIGH_RES_PHOTO) || defined(CAMERA_LOGICAL_ZOOM)
         if (patchedParamsLocked) {
             patchedParams.unlock(paramBuffer);
         }
@@ -980,7 +990,7 @@ ndk::ScopedAStatus CameraDeviceSession::configureStreams(
     status_t ret = mDevice->ops->configure_streams(mDevice, &stream_list);
     ATRACE_END();
 
-#if defined(CAMERA_HIGH_FPS_VIDEO) || defined(CAMERA_HIGH_RES_PHOTO)
+#if defined(CAMERA_HIGH_FPS_VIDEO) || defined(CAMERA_HIGH_RES_PHOTO) || defined(CAMERA_LOGICAL_ZOOM)
     if (patchedParamsLocked) {
         patchedParams.unlock(paramBuffer);
     }

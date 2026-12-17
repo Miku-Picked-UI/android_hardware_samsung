@@ -45,6 +45,10 @@ class SamsungLogicalZoom {
     // Adds ANDROID_CONTROL_ZOOM_RATIO_RANGE and related keys to |chars| when applicable.
     static void patchCharacteristics(common::helper::CameraMetadata* chars);
 
+    // Injects Samsung session parameters (cameraClient=2) needed for logical multi-camera
+    // dual-operation mode and pure Bayer reprocessing. Returns true if |params| was modified.
+    static bool patchSessionParams(common::helper::CameraMetadata* params);
+
     // Ensures default request settings contain ANDROID_CONTROL_ZOOM_RATIO=1.0f and
     // samsung.android.scaler.zoomRatio=1.0f.
     static void patchDefaultRequestSettings(common::helper::CameraMetadata* settings);

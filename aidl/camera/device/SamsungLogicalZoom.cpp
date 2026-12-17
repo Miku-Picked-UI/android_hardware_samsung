@@ -17,6 +17,13 @@
 #include <mutex>
 #include <vector>
 
+#ifndef CAMERA_LOGICAL_ZOOM_CLIENT
+// samsung.android.control.cameraClient value injected for logical multi-camera sessions.
+// 2 triggers the HAL's Samsung SDK path (dual operation mode + pure Bayer reprocessing),
+// avoiding FLITE_BUF P7 vs P1 bufferManager stalls and enabling smooth multi-lens switching.
+#define CAMERA_LOGICAL_ZOOM_CLIENT 2
+#endif
+
 namespace android {
 namespace hardware {
 namespace camera {
@@ -32,6 +39,7 @@ struct SamsungLogicalZoomTags {
     uint32_t availableMinDigitalZoomList = 0;
     uint32_t availableMaxDigitalZoomList = 0;
     uint32_t scalerZoomRatio = 0;
+    uint32_t cameraClient = 0;
 };
 
 std::once_flag sInitFlag;
@@ -211,6 +219,9 @@ void SamsungLogicalZoom::init(const sp<common::helper::SamsungCameraModule>& mod
             ALOGW("%s: Samsung zoom vendor tags not found, logical zoom disabled", __FUNCTION__);
             return;
         }
+        if (!findTag(ops, tags, "samsung.android.control", "cameraClient", &t.cameraClient)) {
+            ALOGW("%s: samsung.android.control.cameraClient vendor tag not found", __FUNCTION__);
+        }
         sTags = t;
     });
 }
@@ -265,6 +276,22 @@ void SamsungLogicalZoom::patchCharacteristics(CameraMetadata* chars) {
     patchLogicalRawSupport(chars);
 
     ALOGI("%s: exposed logical zoom range [%.2f, %.2f]", __FUNCTION__, minZoom, maxZoom);
+}
+
+bool SamsungLogicalZoom::patchSessionParams(CameraMetadata* params) {
+    if (params == nullptr || sTags.cameraClient == 0) {
+        return false;
+    }
+    if (!params->isEmpty() && params->exists(sTags.cameraClient)) {
+        return false;
+    }
+    if (params->isEmpty()) {
+        params->acquire(allocate_camera_metadata(4, 64));
+    }
+    int32_t client = CAMERA_LOGICAL_ZOOM_CLIENT;
+    params->update(sTags.cameraClient, &client, 1);
+    ALOGI("%s: logical zoom session, cameraClient %d", __FUNCTION__, client);
+    return true;
 }
 
 void SamsungLogicalZoom::patchDefaultRequestSettings(CameraMetadata* settings) {
