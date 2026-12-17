@@ -16,6 +16,8 @@
 #include "SamsungHighResPhoto.h"
 #endif
 #ifdef CAMERA_LOGICAL_ZOOM
+#include <cstring>
+
 #include "SamsungLogicalZoom.h"
 #endif
 
@@ -110,6 +112,22 @@ bool CameraDeviceSession::initialize() {
         mClosed = true;
         return true;
     }
+
+#ifdef CAMERA_LOGICAL_ZOOM
+    // Exynos2100 starts the fusion plugin loader through its legacy set_parameters
+    // device op. Session metadata alone leaves the first preview request without a handle.
+    if (mLogicalZoomEnabled && mDeviceVersion == CAMERA_DEVICE_API_VERSION_3_5 &&
+        mDevice->common.module != nullptr && mDevice->common.module->name != nullptr &&
+        std::strcmp(mDevice->common.module->name, "Exynos Camera HAL3") == 0 &&
+        mDevice->ops->reserved[0] != nullptr) {
+        using SetParameters = int (*)(const camera3_device_t*, const char*);
+        auto setParameters = reinterpret_cast<SetParameters>(mDevice->ops->reserved[0]);
+        int status = setParameters(mDevice, "shootingmode=0");
+        if (status != OK) {
+            ALOGW("%s: logical camera fusion setup failed (%d)", __FUNCTION__, status);
+        }
+    }
+#endif
 
     // "ro.camera" properties are no longer supported on vendor side.
     //  Support a fall back for the fmq size override that uses "ro.vendor.camera"
