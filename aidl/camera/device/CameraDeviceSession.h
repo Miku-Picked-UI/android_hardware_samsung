@@ -347,6 +347,13 @@ class CameraDeviceSession : public BnCameraDeviceSession, protected camera3_call
 #ifdef CAMERA_HIGH_RES_PHOTO
     bool mClampHighResExposure = false;
 #endif
+#ifdef CAMERA_LOGICAL_ZOOM
+    bool mLogicalZoomEnabled = false;
+    float mLogicalMinZoom = 1.0f;
+    float mLogicalMaxZoom = 1.0f;
+    float mLastLogicalZoom = 1.0f;
+    std::map<uint32_t, float> mInflightLogicalZoom;
+#endif
 
     bool initialize();
 

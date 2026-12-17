@@ -1,0 +1,259 @@
+/*
+ * SPDX-FileCopyrightText: 2026 The LineageOS Project
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#define LOG_TAG "CamDev-LogicalZoom"
+
+#include "SamsungLogicalZoom.h"
+
+#include <log/log.h>
+#include <system/camera_vendor_tags.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <mutex>
+#include <vector>
+
+namespace android {
+namespace hardware {
+namespace camera {
+namespace device {
+namespace implementation {
+
+using common::helper::CameraMetadata;
+
+namespace {
+
+struct SamsungLogicalZoomTags {
+    bool valid = false;
+    uint32_t availableMinDigitalZoomList = 0;
+    uint32_t availableMaxDigitalZoomList = 0;
+    uint32_t scalerZoomRatio = 0;
+};
+
+std::once_flag sInitFlag;
+SamsungLogicalZoomTags sTags;
+
+bool findTag(const vendor_tag_ops_t& ops, const std::vector<uint32_t>& tags, const char* section,
+             const char* name, uint32_t* out) {
+    for (uint32_t tag : tags) {
+        const char* s = ops.get_section_name(&ops, tag);
+        const char* n = ops.get_tag_name(&ops, tag);
+        if (s != nullptr && n != nullptr && strcmp(s, section) == 0 && strcmp(n, name) == 0) {
+            *out = tag;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool hasLogicalMultiCameraCapability(const CameraMetadata& chars) {
+    camera_metadata_ro_entry caps = chars.find(ANDROID_REQUEST_AVAILABLE_CAPABILITIES);
+    for (size_t i = 0; i < caps.count; i++) {
+        if (caps.data.u8[i] == ANDROID_REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void appendKeysIfMissing(CameraMetadata* chars, uint32_t listTag,
+                         const std::vector<int32_t>& keysToAdd) {
+    const CameraMetadata& ro = *chars;
+    camera_metadata_ro_entry entry = ro.find(listTag);
+    if (entry.count == 0) {
+        return;
+    }
+
+    std::vector<int32_t> keys(entry.data.i32, entry.data.i32 + entry.count);
+    bool changed = false;
+    for (int32_t key : keysToAdd) {
+        if (std::find(keys.begin(), keys.end(), key) == keys.end()) {
+            keys.push_back(key);
+            changed = true;
+        }
+    }
+    if (changed) {
+        chars->update(listTag, keys.data(), keys.size());
+    }
+}
+
+}  // namespace
+
+void SamsungLogicalZoom::init(const sp<common::helper::SamsungCameraModule>& module) {
+    std::call_once(sInitFlag, [&module]() {
+        if (module == nullptr || !module->isVendorTagDefined()) {
+            return;
+        }
+
+        vendor_tag_ops_t ops{};
+        module->getVendorTagOps(&ops);
+        if (ops.get_tag_count == nullptr || ops.get_all_tags == nullptr ||
+            ops.get_section_name == nullptr || ops.get_tag_name == nullptr) {
+            return;
+        }
+
+        int count = ops.get_tag_count(&ops);
+        if (count <= 0) {
+            return;
+        }
+        std::vector<uint32_t> tags(count);
+        ops.get_all_tags(&ops, tags.data());
+
+        SamsungLogicalZoomTags t;
+        t.valid = findTag(ops, tags, "samsung.android.scaler", "availableMinDigitalZoomList",
+                          &t.availableMinDigitalZoomList) &&
+                  findTag(ops, tags, "samsung.android.scaler", "availableMaxDigitalZoomList",
+                          &t.availableMaxDigitalZoomList) &&
+                  findTag(ops, tags, "samsung.android.scaler", "zoomRatio", &t.scalerZoomRatio);
+        if (!t.valid) {
+            ALOGW("%s: Samsung zoom vendor tags not found, logical zoom disabled", __FUNCTION__);
+            return;
+        }
+        sTags = t;
+    });
+}
+
+bool SamsungLogicalZoom::getZoomRange(const CameraMetadata& chars, float* minZoom, float* maxZoom) {
+    if (!sTags.valid || !hasLogicalMultiCameraCapability(chars)) {
+        return false;
+    }
+
+    camera_metadata_ro_entry minEntry = chars.find(sTags.availableMinDigitalZoomList);
+    camera_metadata_ro_entry maxEntry = chars.find(sTags.availableMaxDigitalZoomList);
+    if (minEntry.count < 1 || minEntry.type != TYPE_FLOAT || maxEntry.count < 1 ||
+        maxEntry.type != TYPE_FLOAT) {
+        return false;
+    }
+
+    float minZ = minEntry.data.f[0];
+    float maxZ = maxEntry.data.f[0];
+    if (!std::isfinite(minZ) || !std::isfinite(maxZ) || minZ <= 0.0f || minZ >= 1.0f ||
+        maxZ <= 1.0f) {
+        return false;
+    }
+
+    if (minZoom != nullptr) *minZoom = minZ;
+    if (maxZoom != nullptr) *maxZoom = maxZ;
+    return true;
+}
+
+void SamsungLogicalZoom::patchCharacteristics(CameraMetadata* chars) {
+    if (chars == nullptr || !sTags.valid) {
+        return;
+    }
+
+    float minZoom = 1.0f;
+    float maxZoom = 1.0f;
+    if (!getZoomRange(*chars, &minZoom, &maxZoom)) {
+        return;
+    }
+
+    if (!chars->exists(ANDROID_CONTROL_ZOOM_RATIO_RANGE)) {
+        float zoomRange[2] = {minZoom, maxZoom};
+        chars->update(ANDROID_CONTROL_ZOOM_RATIO_RANGE, zoomRange, 2);
+    }
+
+    appendKeysIfMissing(chars, ANDROID_REQUEST_AVAILABLE_CHARACTERISTICS_KEYS,
+                        {ANDROID_CONTROL_ZOOM_RATIO_RANGE});
+    appendKeysIfMissing(chars, ANDROID_REQUEST_AVAILABLE_REQUEST_KEYS,
+                        {ANDROID_CONTROL_ZOOM_RATIO});
+    appendKeysIfMissing(chars, ANDROID_REQUEST_AVAILABLE_RESULT_KEYS,
+                        {ANDROID_CONTROL_ZOOM_RATIO,
+                         ANDROID_LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID});
+
+    ALOGI("%s: exposed logical zoom range [%.2f, %.2f]", __FUNCTION__, minZoom, maxZoom);
+}
+
+void SamsungLogicalZoom::patchDefaultRequestSettings(CameraMetadata* settings) {
+    if (settings == nullptr || settings->isEmpty()) {
+        return;
+    }
+
+    float defaultZoom = 1.0f;
+    if (!settings->exists(ANDROID_CONTROL_ZOOM_RATIO)) {
+        settings->update(ANDROID_CONTROL_ZOOM_RATIO, &defaultZoom, 1);
+    }
+    if (sTags.valid && !settings->exists(sTags.scalerZoomRatio)) {
+        settings->update(sTags.scalerZoomRatio, &defaultZoom, 1);
+    }
+}
+
+bool SamsungLogicalZoom::patchRequestSettings(const CameraMetadata& chars, float minZoom,
+                                              float maxZoom, CameraMetadata* requestSettings,
+                                              float* outZoomRatio) {
+    if (requestSettings == nullptr || !sTags.valid) {
+        return false;
+    }
+
+    float controlZoom = 1.0f;
+    camera_metadata_entry zoomEntry = requestSettings->find(ANDROID_CONTROL_ZOOM_RATIO);
+    if (zoomEntry.count >= 1 && zoomEntry.type == TYPE_FLOAT) {
+        float z = zoomEntry.data.f[0];
+        if (std::isfinite(z) && z > 0.0f) {
+            controlZoom = z;
+        }
+    }
+
+    if (controlZoom == 1.0f) {
+        camera_metadata_entry crop = requestSettings->find(ANDROID_SCALER_CROP_REGION);
+        camera_metadata_ro_entry active = chars.find(ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+        if (crop.count >= 4 && active.count >= 4) {
+            int32_t activeW = active.data.i32[2];
+            int32_t activeH = active.data.i32[3];
+            int32_t cropW = crop.data.i32[2];
+            int32_t cropH = crop.data.i32[3];
+            if (activeW > 0 && activeH > 0 && cropW > 0 && cropH > 0) {
+                float cropZoom = std::min(static_cast<float>(activeW) / static_cast<float>(cropW),
+                                          static_cast<float>(activeH) / static_cast<float>(cropH));
+                if (std::isfinite(cropZoom) && cropZoom > 1.0f) {
+                    controlZoom = cropZoom;
+                }
+            }
+        }
+    }
+
+    float vendorZoom = std::clamp(controlZoom, minZoom, maxZoom);
+    if (outZoomRatio != nullptr) {
+        *outZoomRatio = vendorZoom;
+    }
+
+    camera_metadata_entry existing = requestSettings->find(sTags.scalerZoomRatio);
+    if (existing.count == 1 && existing.type == TYPE_FLOAT && existing.data.f[0] == vendorZoom) {
+        return false;
+    }
+
+    return requestSettings->update(sTags.scalerZoomRatio, &vendorZoom, 1) == 0;
+}
+
+bool SamsungLogicalZoom::patchCaptureResult(const camera_metadata_t* halResult, float fallbackZoom,
+                                            CameraMetadata* outResult) {
+    if (halResult == nullptr || outResult == nullptr) {
+        return false;
+    }
+
+    camera_metadata_ro_entry_t existing{};
+    if (find_camera_metadata_ro_entry(halResult, ANDROID_CONTROL_ZOOM_RATIO, &existing) == 0) {
+        return false;
+    }
+
+    float zoomRatio = (std::isfinite(fallbackZoom) && fallbackZoom > 0.0f) ? fallbackZoom : 1.0f;
+    if (sTags.valid) {
+        camera_metadata_ro_entry_t vendorZoom{};
+        if (find_camera_metadata_ro_entry(halResult, sTags.scalerZoomRatio, &vendorZoom) == 0 &&
+            vendorZoom.count >= 1 && vendorZoom.type == TYPE_FLOAT &&
+            std::isfinite(vendorZoom.data.f[0]) && vendorZoom.data.f[0] > 0.0f) {
+            zoomRatio = vendorZoom.data.f[0];
+        }
+    }
+
+    return outResult->update(ANDROID_CONTROL_ZOOM_RATIO, &zoomRatio, 1) == 0;
+}
+
+}  // namespace implementation
+}  // namespace device
+}  // namespace camera
+}  // namespace hardware
+}  // namespace android

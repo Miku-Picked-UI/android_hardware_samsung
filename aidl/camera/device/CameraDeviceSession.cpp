@@ -15,6 +15,9 @@
 #ifdef CAMERA_HIGH_RES_PHOTO
 #include "SamsungHighResPhoto.h"
 #endif
+#ifdef CAMERA_LOGICAL_ZOOM
+#include "SamsungLogicalZoom.h"
+#endif
 
 #include <SamsungCameraModule.h>
 #include <aidl/android/hardware/camera/device/ErrorMsg.h>
@@ -86,6 +89,11 @@ CameraDeviceSession::CameraDeviceSession(camera3_device_t* device,
     }
 
     (void)SamsungCameraModule::isLogicalMultiCamera(mDeviceInfo, &mPhysicalCameraIds);
+
+#ifdef CAMERA_LOGICAL_ZOOM
+    mLogicalZoomEnabled =
+            SamsungLogicalZoom::getZoomRange(mDeviceInfo, &mLogicalMinZoom, &mLogicalMaxZoom);
+#endif
 
     mInitFail = initialize();
 }
@@ -1188,6 +1196,11 @@ Status CameraDeviceSession::constructDefaultRequestSettingsRaw(int type,
                 mOverridenRequest.update(ANDROID_CONTROL_POST_RAW_SENSITIVITY_BOOST, defaultBoost,
                                          1);
             }
+#ifdef CAMERA_LOGICAL_ZOOM
+            if (mLogicalZoomEnabled) {
+                SamsungLogicalZoom::patchDefaultRequestSettings(&mOverridenRequest);
+            }
+#endif
             const camera_metadata_t* metaBuffer = mOverridenRequest.getAndLock();
             convertToAidl(metaBuffer, outMetadata);
             mOverridenRequest.unlock(metaBuffer);
@@ -1358,8 +1371,23 @@ Status CameraDeviceSession::processOneCaptureRequest(const CaptureRequest& reque
             settingsOverridden = true;
         }
     }
+#ifdef CAMERA_LOGICAL_ZOOM
+    bool logicalZoomSkipHighFps = mLogicalZoomEnabled;
+    float logicalZoomApplied = 1.0f;
+    if (mLogicalZoomEnabled && halRequest.settings != nullptr) {
+        if (!settingsOverridden) {
+            settingsOverride = halRequest.settings;  // clones
+        }
+        if (SamsungLogicalZoom::patchRequestSettings(mDeviceInfo, mLogicalMinZoom, mLogicalMaxZoom,
+                                                     &settingsOverride, &logicalZoomApplied)) {
+            settingsOverridden = true;
+        }
+    }
+#else
+    constexpr bool logicalZoomSkipHighFps = false;
+#endif
 #ifdef CAMERA_HIGH_FPS_VIDEO
-    if (mSyncHighFpsVendorZoom && halRequest.settings != nullptr) {
+    if (mSyncHighFpsVendorZoom && !logicalZoomSkipHighFps && halRequest.settings != nullptr) {
         if (!settingsOverridden) {
             settingsOverride = halRequest.settings;  // clones
         }
@@ -1431,6 +1459,16 @@ Status CameraDeviceSession::processOneCaptureRequest(const CaptureRequest& reque
     halRequest.physcam_id = physicalCameraIds.data();
     halRequest.physcam_settings = physicalCameraSettings.data();
 
+#ifdef CAMERA_LOGICAL_ZOOM
+    if (mLogicalZoomEnabled) {
+        Mutex::Autolock _l(mInflightLock);
+        if (halRequest.settings != nullptr) {
+            mLastLogicalZoom = logicalZoomApplied;
+        }
+        mInflightLogicalZoom[request.frameNumber] = mLastLogicalZoom;
+    }
+#endif
+
     ATRACE_ASYNC_BEGIN("frame capture", request.frameNumber);
     ATRACE_BEGIN("camera3->process_capture_request");
     status_t ret = mDevice->ops->process_capture_request(mDevice, &halRequest);
@@ -1454,6 +1492,11 @@ Status CameraDeviceSession::processOneCaptureRequest(const CaptureRequest& reque
         if (aeCancelTriggerNeeded) {
             mInflightAETriggerOverrides.erase(request.frameNumber);
         }
+#ifdef CAMERA_LOGICAL_ZOOM
+        if (mLogicalZoomEnabled) {
+            mInflightLogicalZoom.erase(request.frameNumber);
+        }
+#endif
 
         if (ret == BAD_VALUE) {
             return Status::ILLEGAL_ARGUMENT;
@@ -1501,6 +1544,9 @@ ndk::ScopedAStatus CameraDeviceSession::close() {
             buffers.clear();
         }
         mCirculatingBuffers.clear();
+#ifdef CAMERA_LOGICAL_ZOOM
+        mInflightLogicalZoom.clear();
+#endif
 
         mClosed = true;
     }
@@ -1613,6 +1659,31 @@ status_t CameraDeviceSession::constructCaptureResult(CaptureResult& result,
                 mInflightAETriggerOverrides.erase(frameNumber);
             }
         }
+
+#ifdef CAMERA_LOGICAL_ZOOM
+        if (mLogicalZoomEnabled && hal_result->partial_result == mNumPartialResults) {
+            float fallbackZoom = mLastLogicalZoom;
+            auto zoomIt = mInflightLogicalZoom.find(frameNumber);
+            if (zoomIt != mInflightLogicalZoom.end()) {
+                fallbackZoom = zoomIt->second;
+                mInflightLogicalZoom.erase(zoomIt);
+            }
+            while (mInflightLogicalZoom.size() > 64) {
+                mInflightLogicalZoom.erase(mInflightLogicalZoom.begin());
+            }
+            camera_metadata_ro_entry zoomEntry;
+            if (find_camera_metadata_ro_entry(hal_result->result, ANDROID_CONTROL_ZOOM_RATIO,
+                                              &zoomEntry) != 0) {
+                if (!resultOverriden) {
+                    mOverridenResult.clear();
+                    mOverridenResult.append(hal_result->result);
+                    resultOverriden = true;
+                }
+                SamsungLogicalZoom::patchCaptureResult(hal_result->result, fallbackZoom,
+                                                         &mOverridenResult);
+            }
+        }
+#endif
 
         if (resultOverriden) {
             const camera_metadata_t* metaBuffer = mOverridenResult.getAndLock();
@@ -1815,6 +1886,9 @@ void CameraDeviceSession::sNotify(const camera3_callback_ops* cb, const camera3_
                 if (d->mInflightRawBoostPresent.end() != boostEntry) {
                     d->mInflightRawBoostPresent.erase(error.frameNumber);
                 }
+#ifdef CAMERA_LOGICAL_ZOOM
+                d->mInflightLogicalZoom.erase(error.frameNumber);
+#endif
 
             } break;
             case ErrorCode::ERROR_BUFFER:

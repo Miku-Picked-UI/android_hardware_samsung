@@ -15,6 +15,9 @@
 #ifdef CAMERA_HIGH_RES_PHOTO
 #include "SamsungHighResPhoto.h"
 #endif
+#ifdef CAMERA_LOGICAL_ZOOM
+#include "SamsungLogicalZoom.h"
+#endif
 
 #include <cutils/trace.h>
 
@@ -86,7 +89,7 @@ ndk::ScopedAStatus CameraDevice::getCameraCharacteristics(CameraMetadata* _aidl_
                 metadata.update(ANDROID_FLASH_INFO_STRENGTH_MAXIMUM_LEVEL, &torchStrengthLevels, 1);
             }
 
-#if defined(CAMERA_HIGH_FPS_VIDEO) || defined(CAMERA_HIGH_RES_PHOTO)
+#if defined(CAMERA_HIGH_FPS_VIDEO) || defined(CAMERA_HIGH_RES_PHOTO) || defined(CAMERA_LOGICAL_ZOOM)
             // The static metadata buffer is owned by the HAL and entries are added here, which
             // may reallocate it: patch a copy instead.
             common::helper::CameraMetadata patched(clone_camera_metadata(metadata.release()));
@@ -97,6 +100,10 @@ ndk::ScopedAStatus CameraDevice::getCameraCharacteristics(CameraMetadata* _aidl_
 #ifdef CAMERA_HIGH_RES_PHOTO
             SamsungHighResPhoto::init(mModule);
             SamsungHighResPhoto::patchCharacteristics(&patched);
+#endif
+#ifdef CAMERA_LOGICAL_ZOOM
+            SamsungLogicalZoom::init(mModule);
+            SamsungLogicalZoom::patchCharacteristics(&patched);
 #endif
             const camera_metadata_t* patchedRaw = patched.getAndLock();
             convertToAidl(patchedRaw, _aidl_return);
@@ -367,6 +374,9 @@ ndk::ScopedAStatus CameraDevice::open(const std::shared_ptr<ICameraDeviceCallbac
 #endif
 #ifdef CAMERA_HIGH_RES_PHOTO
         SamsungHighResPhoto::init(mModule);
+#endif
+#ifdef CAMERA_LOGICAL_ZOOM
+        SamsungLogicalZoom::init(mModule);
 #endif
 
         session = createSession(device, info.static_camera_characteristics, in_callback);

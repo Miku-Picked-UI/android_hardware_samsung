@@ -20,12 +20,16 @@ cc_library_shared {
     }) + select(soong_config_variable("samsungCameraVars", "high_res_photo"), {
         true: ["-DCAMERA_HIGH_RES_PHOTO"],
         default: [],
+    }) + select(soong_config_variable("samsungCameraVars", "logical_zoom"), {
+        true: ["-DCAMERA_LOGICAL_ZOOM"],
+        default: [],
     }),
     srcs: [
         "CameraDevice.cpp",
         "CameraDeviceSession.cpp",
         "SamsungHighFpsVideo.cpp",
         "SamsungHighResPhoto.cpp",
+        "SamsungLogicalZoom.cpp",
         "convert.cpp",
     ],
     shared_libs: [

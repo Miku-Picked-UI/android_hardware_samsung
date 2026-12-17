@@ -229,8 +229,8 @@ bool CameraProvider::initialize() {
     };
     for (int i : extraIDs) {
         if (initCamera(i)) {
-            mModule.clear();
-            return true;
+            ALOGW("%s: Skipping unavailable extra camera ID %d", __FUNCTION__, i);
+            continue;
         } else {
             mNumberOfLegacyCameras++;
         }
