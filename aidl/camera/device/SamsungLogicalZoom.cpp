@@ -9,6 +9,7 @@
 
 #include <log/log.h>
 #include <system/camera_vendor_tags.h>
+#include <system/graphics-base.h>
 
 #include <algorithm>
 #include <cmath>
@@ -78,6 +79,104 @@ void appendKeysIfMissing(CameraMetadata* chars, uint32_t listTag,
     if (changed) {
         chars->update(listTag, keys.data(), keys.size());
     }
+}
+
+void patchLogicalRawSupport(CameraMetadata* chars) {
+    const CameraMetadata& ro = *chars;
+
+    camera_metadata_ro_entry maxOut = ro.find(ANDROID_REQUEST_MAX_NUM_OUTPUT_STREAMS);
+    if (maxOut.count < 1 || maxOut.data.i32[0] < 1) {
+        return;
+    }
+
+    camera_metadata_ro_entry active = ro.find(ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+    if (active.count < 4 || active.data.i32[2] <= 0 || active.data.i32[3] <= 0) {
+        return;
+    }
+    int32_t w = active.data.i32[2];
+    int32_t h = active.data.i32[3];
+
+    camera_metadata_ro_entry configs = ro.find(ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS);
+    if (configs.count > 0 && configs.count % 4 == 0) {
+        bool hasRaw = false;
+        for (size_t i = 0; i < configs.count; i += 4) {
+            if (configs.data.i32[i] == HAL_PIXEL_FORMAT_RAW16 &&
+                configs.data.i32[i + 1] == w && configs.data.i32[2 + i] == h &&
+                configs.data.i32[i + 3] == ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT) {
+                hasRaw = true;
+                break;
+            }
+        }
+        if (!hasRaw) {
+            std::vector<int32_t> newConfigs(configs.data.i32, configs.data.i32 + configs.count);
+            newConfigs.push_back(HAL_PIXEL_FORMAT_RAW16);
+            newConfigs.push_back(w);
+            newConfigs.push_back(h);
+            newConfigs.push_back(ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT);
+            chars->update(ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS, newConfigs.data(),
+                          newConfigs.size());
+        }
+    }
+
+    camera_metadata_ro_entry minDur = ro.find(ANDROID_SCALER_AVAILABLE_MIN_FRAME_DURATIONS);
+    if (minDur.count > 0 && minDur.count % 4 == 0) {
+        bool hasRaw = false;
+        for (size_t i = 0; i < minDur.count; i += 4) {
+            if (minDur.data.i64[i] == HAL_PIXEL_FORMAT_RAW16 &&
+                minDur.data.i64[i + 1] == w && minDur.data.i64[i + 2] == h) {
+                hasRaw = true;
+                break;
+            }
+        }
+        if (!hasRaw) {
+            std::vector<int64_t> newDur(minDur.data.i64, minDur.data.i64 + minDur.count);
+            newDur.push_back(HAL_PIXEL_FORMAT_RAW16);
+            newDur.push_back(w);
+            newDur.push_back(h);
+            newDur.push_back(33333333LL);
+            chars->update(ANDROID_SCALER_AVAILABLE_MIN_FRAME_DURATIONS, newDur.data(),
+                          newDur.size());
+        }
+    }
+
+    camera_metadata_ro_entry stallDur = ro.find(ANDROID_SCALER_AVAILABLE_STALL_DURATIONS);
+    if (stallDur.count > 0 && stallDur.count % 4 == 0) {
+        bool hasRaw = false;
+        for (size_t i = 0; i < stallDur.count; i += 4) {
+            if (stallDur.data.i64[i] == HAL_PIXEL_FORMAT_RAW16 &&
+                stallDur.data.i64[i + 1] == w && stallDur.data.i64[i + 2] == h) {
+                hasRaw = true;
+                break;
+            }
+        }
+        if (!hasRaw) {
+            std::vector<int64_t> newStall(stallDur.data.i64, stallDur.data.i64 + stallDur.count);
+            newStall.push_back(HAL_PIXEL_FORMAT_RAW16);
+            newStall.push_back(w);
+            newStall.push_back(h);
+            newStall.push_back(0LL);
+            chars->update(ANDROID_SCALER_AVAILABLE_STALL_DURATIONS, newStall.data(),
+                          newStall.size());
+        }
+    }
+
+    camera_metadata_ro_entry caps = ro.find(ANDROID_REQUEST_AVAILABLE_CAPABILITIES);
+    if (caps.count > 0) {
+        bool hasRawCap = false;
+        for (size_t i = 0; i < caps.count; i++) {
+            if (caps.data.u8[i] == ANDROID_REQUEST_AVAILABLE_CAPABILITIES_RAW) {
+                hasRawCap = true;
+                break;
+            }
+        }
+        if (!hasRawCap) {
+            std::vector<uint8_t> newCaps(caps.data.u8, caps.data.u8 + caps.count);
+            newCaps.push_back(ANDROID_REQUEST_AVAILABLE_CAPABILITIES_RAW);
+            chars->update(ANDROID_REQUEST_AVAILABLE_CAPABILITIES, newCaps.data(), newCaps.size());
+        }
+    }
+
+    ALOGI("%s: exposed RAW16 %dx%d on logical camera", __FUNCTION__, w, h);
 }
 
 }  // namespace
@@ -163,6 +262,7 @@ void SamsungLogicalZoom::patchCharacteristics(CameraMetadata* chars) {
     appendKeysIfMissing(chars, ANDROID_REQUEST_AVAILABLE_RESULT_KEYS,
                         {ANDROID_CONTROL_ZOOM_RATIO,
                          ANDROID_LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID});
+    patchLogicalRawSupport(chars);
 
     ALOGI("%s: exposed logical zoom range [%.2f, %.2f]", __FUNCTION__, minZoom, maxZoom);
 }
