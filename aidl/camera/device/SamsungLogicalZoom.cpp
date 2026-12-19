@@ -392,6 +392,55 @@ bool SamsungLogicalZoom::patchCaptureResult(const camera_metadata_t* halResult, 
     return outResult->update(ANDROID_CONTROL_ZOOM_RATIO, &zoomRatio, 1) == 0;
 }
 
+namespace {
+
+// Largest valid value of each 3A state, from the Android camera metadata definitions.
+// The Exynos HAL reports Samsung-only values (for example afState 101 while the
+// fixed-focus ultrawide sensor is active), which break clients that map the
+// standard enums strictly.
+struct StateLimit {
+    uint32_t tag;
+    uint8_t maxValue;
+    uint8_t fallback;
+};
+
+constexpr StateLimit kStateLimits[] = {
+        {ANDROID_CONTROL_AF_STATE, ANDROID_CONTROL_AF_STATE_PASSIVE_UNFOCUSED,
+         ANDROID_CONTROL_AF_STATE_INACTIVE},
+        {ANDROID_CONTROL_AE_STATE, ANDROID_CONTROL_AE_STATE_PRECAPTURE,
+         ANDROID_CONTROL_AE_STATE_INACTIVE},
+        {ANDROID_CONTROL_AWB_STATE, ANDROID_CONTROL_AWB_STATE_LOCKED,
+         ANDROID_CONTROL_AWB_STATE_INACTIVE},
+};
+
+}  // namespace
+
+bool SamsungLogicalZoom::hasInvalidStates(const camera_metadata_t* halResult) {
+    if (halResult == nullptr) {
+        return false;
+    }
+    for (const auto& limit : kStateLimits) {
+        camera_metadata_ro_entry_t entry{};
+        if (find_camera_metadata_ro_entry(halResult, limit.tag, &entry) == 0 && entry.count == 1 &&
+            entry.type == TYPE_BYTE && entry.data.u8[0] > limit.maxValue) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void SamsungLogicalZoom::sanitizeStates(CameraMetadata* result) {
+    if (result == nullptr) {
+        return;
+    }
+    for (const auto& limit : kStateLimits) {
+        camera_metadata_entry entry = result->find(limit.tag);
+        if (entry.count == 1 && entry.type == TYPE_BYTE && entry.data.u8[0] > limit.maxValue) {
+            result->update(limit.tag, &limit.fallback, 1);
+        }
+    }
+}
+
 }  // namespace implementation
 }  // namespace device
 }  // namespace camera

@@ -358,9 +358,8 @@ class CameraDeviceSession : public BnCameraDeviceSession, protected camera3_call
     std::unordered_set<int> mLogicalRawStreamIds;
     std::unordered_set<int> mLogicalPreviewStreamIds;
     bool mLogicalPreviewReady = false;
-    uint8_t mLogicalCaptureIntent = ANDROID_CONTROL_CAPTURE_INTENT_PREVIEW;
-    uint32_t mLogicalZoomChangeFrame = 0;
-    uint32_t mLogicalRawPauseFrames = 0;
+    // RAW output is withheld from preview requests until this monotonic time.
+    nsecs_t mLogicalRawResumeTime = 0;
     ::android::hardware::camera::common::helper::CameraMetadata mLogicalStartupSettings;
     struct PausedRawRequest {
         std::vector<camera3_stream_buffer_t> buffers;

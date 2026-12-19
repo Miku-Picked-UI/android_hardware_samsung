@@ -65,6 +65,12 @@ class SamsungLogicalZoom {
     // Returns true if |outResult| was modified.
     static bool patchCaptureResult(const camera_metadata_t* halResult, float fallbackZoom,
                                    common::helper::CameraMetadata* outResult);
+
+    // Returns true if |halResult| reports an AF, AE or AWB state outside the standard enum.
+    static bool hasInvalidStates(const camera_metadata_t* halResult);
+
+    // Replaces out-of-range AF, AE and AWB states in |result| with INACTIVE.
+    static void sanitizeStates(common::helper::CameraMetadata* result);
 };
 
 }  // namespace implementation

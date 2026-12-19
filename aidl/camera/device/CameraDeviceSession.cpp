@@ -58,7 +58,15 @@ static constexpr int METADATA_SHRINK_ABS_THRESHOLD = 4096;
 static constexpr int METADATA_SHRINK_REL_THRESHOLD = 2;
 
 #ifdef CAMERA_LOGICAL_ZOOM
-static constexpr uint32_t LOGICAL_RAW_SETTLE_FRAMES = 32;
+// Time to hold RAW output after the session starts, letting the first preview
+// frames settle on the wide sensor.
+static constexpr nsecs_t LOGICAL_RAW_STARTUP_HOLD = ms2ns(1000);
+// Time to hold RAW output after a zoom change. The Exynos SAT logic streams a
+// second sensor for about five seconds after each zoom change. A pure-Bayer RAW
+// reprocessing capture during that window reuses the second sensor's 3AA
+// instance and trips a fatal ISP firmware assert (kernel panic), so RAW stays
+// off until the HAL has returned to single-sensor operation.
+static constexpr nsecs_t LOGICAL_RAW_ZOOM_HOLD = ms2ns(7000);
 #endif
 
 HandleImporter CameraDeviceSession::sHandleImporter;
@@ -1066,9 +1074,7 @@ ndk::ScopedAStatus CameraDeviceSession::configureStreams(
                 in_requestedConfiguration.operationMode == StreamConfigurationMode::NORMAL_MODE;
         mLogicalPreviewReady = false;
         mLogicalStartupSettings.clear();
-        mLogicalCaptureIntent = ANDROID_CONTROL_CAPTURE_INTENT_PREVIEW;
-        mLogicalRawPauseFrames = 0;
-        mLogicalZoomChangeFrame = 0;
+        mLogicalRawResumeTime = 0;
         mLastLogicalZoom = 1.0f;
         mInflightLogicalZoom.clear();
 #endif
@@ -1123,7 +1129,9 @@ bool CameraDeviceSession::preProcessConfigurationLocked(
         int id = requestedConfiguration.streams[i].id;
 
         if (mStreamMap.count(id) == 0) {
-            Camera3Stream stream;
+            // Value-initialize: the Exynos HAL reads Samsung's reserved stream
+            // fields, which convertFromAidl() does not set.
+            Camera3Stream stream{};
             convertFromAidl(requestedConfiguration.streams[i], &stream);
             mStreamMap[id] = stream;
             mPhysicalCameraIdMap[id] = requestedConfiguration.streams[i].physicalCameraId;
@@ -1470,13 +1478,6 @@ Status CameraDeviceSession::processOneCaptureRequest(const CaptureRequest& reque
                                                      startOnWide)) {
             settingsOverridden = true;
         }
-        if (logicalRawSession) {
-            auto intent = settingsOverride.find(ANDROID_CONTROL_CAPTURE_INTENT);
-            if (intent.count == 1 && intent.type == TYPE_BYTE) {
-                Mutex::Autolock _l(mInflightLock);
-                mLogicalCaptureIntent = intent.data.u8[0];
-            }
-        }
     }
 #else
     constexpr bool logicalZoomSkipHighFps = false;
@@ -1557,23 +1558,25 @@ Status CameraDeviceSession::processOneCaptureRequest(const CaptureRequest& reque
 #ifdef CAMERA_LOGICAL_ZOOM
     if (mLogicalZoomEnabled) {
         Mutex::Autolock _l(mInflightLock);
-        if (logicalRawSession &&
-            (mFirstRequest || (halRequest.settings != nullptr &&
-                               std::abs(logicalZoomApplied - mLastLogicalZoom) > 0.001f))) {
+        nsecs_t now = systemTime(SYSTEM_TIME_MONOTONIC);
+        if (logicalRawSession) {
             // Continuous RAW requests keep the Exynos capture pipeline active
             // and prevent SAT from completing the preview sensor transition.
-            // Let outstanding RAW frames drain and give the new zoom a full
-            // preview settling interval before resuming ZSL RAW output.
-            mLogicalZoomChangeFrame = request.frameNumber;
-            mLogicalRawPauseFrames = LOGICAL_RAW_SETTLE_FRAMES;
+            if (mFirstRequest) {
+                mLogicalRawResumeTime = now + LOGICAL_RAW_STARTUP_HOLD;
+            } else if (halRequest.settings != nullptr &&
+                       std::abs(logicalZoomApplied - mLastLogicalZoom) > 0.001f) {
+                mLogicalRawResumeTime = now + LOGICAL_RAW_ZOOM_HOLD;
+            }
         }
         if (halRequest.settings != nullptr) {
             mLastLogicalZoom = logicalZoomApplied;
         }
         mInflightLogicalZoom[request.frameNumber] = mLastLogicalZoom;
+        // Requests without a preview output are left alone: removing their RAW
+        // buffer would leave the HAL a request with no outputs.
         if (logicalRawSession && hasPreviewOutput && !hasInputBuf &&
-            mLogicalCaptureIntent == ANDROID_CONTROL_CAPTURE_INTENT_PREVIEW &&
-            mLogicalRawPauseFrames > 0) {
+            now < mLogicalRawResumeTime) {
             for (auto it = outHalBufs.begin(); it != outHalBufs.end();) {
                 int streamId = static_cast<Camera3Stream*>(it->stream)->mId;
                 if (mLogicalRawStreamIds.count(streamId) != 0 && it->buffer != nullptr &&
@@ -1804,9 +1807,6 @@ status_t CameraDeviceSession::constructCaptureResult(CaptureResult& result,
         if (mLogicalZoomEnabled && hal_result->partial_result == mNumPartialResults) {
             if (mLogicalRawSession) {
                 mLogicalPreviewReady = true;
-                if (mLogicalRawPauseFrames > 0 && frameNumber >= mLogicalZoomChangeFrame) {
-                    --mLogicalRawPauseFrames;
-                }
             }
             float fallbackZoom = mLastLogicalZoom;
             auto zoomIt = mInflightLogicalZoom.find(frameNumber);
@@ -1828,6 +1828,14 @@ status_t CameraDeviceSession::constructCaptureResult(CaptureResult& result,
                 SamsungLogicalZoom::patchCaptureResult(hal_result->result, fallbackZoom,
                                                          &mOverridenResult);
             }
+        }
+        if (mLogicalZoomEnabled && SamsungLogicalZoom::hasInvalidStates(hal_result->result)) {
+            if (!resultOverriden) {
+                mOverridenResult.clear();
+                mOverridenResult.append(hal_result->result);
+                resultOverriden = true;
+            }
+            SamsungLogicalZoom::sanitizeStates(&mOverridenResult);
         }
 #endif
 
