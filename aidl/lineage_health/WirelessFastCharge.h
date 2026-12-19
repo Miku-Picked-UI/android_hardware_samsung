@@ -27,6 +27,9 @@ class WirelessFastCharge : public BnWirelessFastCharge {
 
   private:
     int64_t mSupportedModes;
+    // Some kernels expose the pad control node as write-only, so its value reads back empty.
+    // Keep the last mode written here and report it in that case.
+    WirelessFastChargeMode mLastMode = WirelessFastChargeMode::WIRELESS_FAST_CHARGE;
 };
 
 }  // namespace health

@@ -36,7 +36,10 @@ ndk::ScopedAStatus WirelessFastCharge::getWirelessFastChargeMode(WirelessFastCha
     }
     wafcDisableContent = android::base::Trim(wafcDisableContent);
 
-    if (wafcDisableContent == "1") {
+    if (wafcDisableContent.empty()) {
+        // The node is write-only on this kernel. The driver accepted the last write, so report it.
+        *_aidl_return = mLastMode;
+    } else if (wafcDisableContent == "1") {
         *_aidl_return = WirelessFastChargeMode::NONE;
         return ndk::ScopedAStatus::ok();
     } else if (wafcDisableContent == "2") {
@@ -71,6 +74,7 @@ ndk::ScopedAStatus WirelessFastCharge::setWirelessFastChargeMode(WirelessFastCha
             WRITE_WITH_CHECK(WAFC_DISABLE_NODE, "2", true)
             break;
     }
+    mLastMode = in_mode;
 
     return getWirelessFastChargeMode(_aidl_return);
 }
