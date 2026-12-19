@@ -58,7 +58,7 @@ class SamsungLogicalZoom {
     // |outZoomRatio| if non-null. Returns true if |requestSettings| was modified.
     static bool patchRequestSettings(const common::helper::CameraMetadata& chars, float minZoom,
                                      float maxZoom, common::helper::CameraMetadata* requestSettings,
-                                     float* outZoomRatio);
+                                     float* outZoomRatio, bool startOnWide = false);
 
     // Populates ANDROID_CONTROL_ZOOM_RATIO in |outResult| if |halResult| does not already contain
     // it, preferring samsung.android.scaler.zoomRatio from |halResult| or |fallbackZoom|.

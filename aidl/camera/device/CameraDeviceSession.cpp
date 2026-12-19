@@ -16,6 +16,8 @@
 #include "SamsungHighResPhoto.h"
 #endif
 #ifdef CAMERA_LOGICAL_ZOOM
+#include <system/graphics-base.h>
+#include <cmath>
 #include <cstring>
 
 #include "SamsungLogicalZoom.h"
@@ -38,6 +40,7 @@ using ::aidl::android::hardware::camera::device::ErrorCode;
 using ::aidl::android::hardware::camera::device::ErrorMsg;
 using ::aidl::android::hardware::camera::device::PhysicalCameraMetadata;
 using ::aidl::android::hardware::camera::device::ShutterMsg;
+using ::aidl::android::hardware::camera::device::StreamConfigurationMode;
 using ::aidl::android::hardware::camera::device::StreamType;
 using ::aidl::android::hardware::graphics::common::BufferUsage;
 using ::android::hardware::camera::common::helper::SamsungCameraModule;
@@ -53,6 +56,10 @@ static constexpr int32_t CAMERA_RESULT_METADATA_QUEUE_SIZE = 1 << 20 /* 1MB */;
 // Heuristically picked by size of one page
 static constexpr int METADATA_SHRINK_ABS_THRESHOLD = 4096;
 static constexpr int METADATA_SHRINK_REL_THRESHOLD = 2;
+
+#ifdef CAMERA_LOGICAL_ZOOM
+static constexpr uint32_t LOGICAL_RAW_SETTLE_FRAMES = 32;
+#endif
 
 HandleImporter CameraDeviceSession::sHandleImporter;
 buffer_handle_t CameraDeviceSession::sEmptyBuffer = nullptr;
@@ -1038,6 +1045,33 @@ ndk::ScopedAStatus CameraDeviceSession::configureStreams(
     } else {
         convertToAidl(stream_list, _aidl_return);
         mFirstRequest = true;
+#ifdef CAMERA_LOGICAL_ZOOM
+        mLogicalRawStreamIds.clear();
+        mLogicalPreviewStreamIds.clear();
+        for (const auto& stream : in_requestedConfiguration.streams) {
+            if (stream.streamType != StreamType::OUTPUT || !stream.physicalCameraId.empty()) {
+                continue;
+            }
+            int format = static_cast<int>(stream.format);
+            if (format == HAL_PIXEL_FORMAT_RAW16) {
+                mLogicalRawStreamIds.insert(stream.id);
+            } else if (format == HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED ||
+                       format == HAL_PIXEL_FORMAT_YCbCr_420_888) {
+                mLogicalPreviewStreamIds.insert(stream.id);
+            }
+        }
+        mLogicalRawSession =
+                mLogicalZoomEnabled && !mLogicalRawStreamIds.empty() &&
+                !mLogicalPreviewStreamIds.empty() &&
+                in_requestedConfiguration.operationMode == StreamConfigurationMode::NORMAL_MODE;
+        mLogicalPreviewReady = false;
+        mLogicalStartupSettings.clear();
+        mLogicalCaptureIntent = ANDROID_CONTROL_CAPTURE_INTENT_PREVIEW;
+        mLogicalRawPauseFrames = 0;
+        mLogicalZoomChangeFrame = 0;
+        mLastLogicalZoom = 1.0f;
+        mInflightLogicalZoom.clear();
+#endif
     }
 
     return fromStatus(status);
@@ -1402,13 +1436,46 @@ Status CameraDeviceSession::processOneCaptureRequest(const CaptureRequest& reque
 #ifdef CAMERA_LOGICAL_ZOOM
     bool logicalZoomSkipHighFps = mLogicalZoomEnabled;
     float logicalZoomApplied = 1.0f;
-    if (mLogicalZoomEnabled && halRequest.settings != nullptr) {
+    bool startOnWide = false;
+    bool replayStartupSettings = false;
+    bool hasPreviewOutput = false;
+    std::vector<camera3_stream_buffer_t> pausedRawBuffers;
+    bool logicalRawSession;
+    {
+        Mutex::Autolock _l(mInflightLock);
+        logicalRawSession = mLogicalRawSession;
+        if (logicalRawSession) {
+            for (const auto& buffer : request.outputBuffers) {
+                hasPreviewOutput |= mLogicalPreviewStreamIds.count(buffer.streamId) != 0;
+            }
+            startOnWide = !mLogicalPreviewReady && hasPreviewOutput;
+            if (startOnWide && halRequest.settings != nullptr) {
+                mLogicalStartupSettings = halRequest.settings;
+            } else if (mLogicalPreviewReady && halRequest.settings == nullptr &&
+                       !mLogicalStartupSettings.isEmpty()) {
+                // The framework may omit repeated settings. Restore the original
+                // zoom after the initial wide result even in that case.
+                settingsOverride = mLogicalStartupSettings;
+                replayStartupSettings = true;
+                settingsOverridden = true;
+            }
+        }
+    }
+    if (mLogicalZoomEnabled && (halRequest.settings != nullptr || replayStartupSettings)) {
         if (!settingsOverridden) {
             settingsOverride = halRequest.settings;  // clones
         }
         if (SamsungLogicalZoom::patchRequestSettings(mDeviceInfo, mLogicalMinZoom, mLogicalMaxZoom,
-                                                     &settingsOverride, &logicalZoomApplied)) {
+                                                     &settingsOverride, &logicalZoomApplied,
+                                                     startOnWide)) {
             settingsOverridden = true;
+        }
+        if (logicalRawSession) {
+            auto intent = settingsOverride.find(ANDROID_CONTROL_CAPTURE_INTENT);
+            if (intent.count == 1 && intent.type == TYPE_BYTE) {
+                Mutex::Autolock _l(mInflightLock);
+                mLogicalCaptureIntent = intent.data.u8[0];
+            }
         }
     }
 #else
@@ -1490,10 +1557,40 @@ Status CameraDeviceSession::processOneCaptureRequest(const CaptureRequest& reque
 #ifdef CAMERA_LOGICAL_ZOOM
     if (mLogicalZoomEnabled) {
         Mutex::Autolock _l(mInflightLock);
+        if (logicalRawSession &&
+            (mFirstRequest || (halRequest.settings != nullptr &&
+                               std::abs(logicalZoomApplied - mLastLogicalZoom) > 0.001f))) {
+            // Continuous RAW requests keep the Exynos capture pipeline active
+            // and prevent SAT from completing the preview sensor transition.
+            // Let outstanding RAW frames drain and give the new zoom a full
+            // preview settling interval before resuming ZSL RAW output.
+            mLogicalZoomChangeFrame = request.frameNumber;
+            mLogicalRawPauseFrames = LOGICAL_RAW_SETTLE_FRAMES;
+        }
         if (halRequest.settings != nullptr) {
             mLastLogicalZoom = logicalZoomApplied;
         }
         mInflightLogicalZoom[request.frameNumber] = mLastLogicalZoom;
+        if (logicalRawSession && hasPreviewOutput && !hasInputBuf &&
+            mLogicalCaptureIntent == ANDROID_CONTROL_CAPTURE_INTENT_PREVIEW &&
+            mLogicalRawPauseFrames > 0) {
+            for (auto it = outHalBufs.begin(); it != outHalBufs.end();) {
+                int streamId = static_cast<Camera3Stream*>(it->stream)->mId;
+                if (mLogicalRawStreamIds.count(streamId) != 0 && it->buffer != nullptr &&
+                    *it->buffer != nullptr) {
+                    pausedRawBuffers.push_back(*it);
+                    it = outHalBufs.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            halRequest.num_output_buffers = outHalBufs.size();
+            halRequest.output_buffers = outHalBufs.data();
+            if (!pausedRawBuffers.empty()) {
+                mLogicalPausedRawRequests[request.frameNumber].buffers =
+                        std::move(pausedRawBuffers);
+            }
+        }
     }
 #endif
 
@@ -1523,6 +1620,7 @@ Status CameraDeviceSession::processOneCaptureRequest(const CaptureRequest& reque
 #ifdef CAMERA_LOGICAL_ZOOM
         if (mLogicalZoomEnabled) {
             mInflightLogicalZoom.erase(request.frameNumber);
+            mLogicalPausedRawRequests.erase(request.frameNumber);
         }
 #endif
 
@@ -1533,6 +1631,14 @@ Status CameraDeviceSession::processOneCaptureRequest(const CaptureRequest& reque
         }
     }
 
+#ifdef CAMERA_LOGICAL_ZOOM
+    if (logicalRawSession && !startOnWide && halRequest.settings != nullptr) {
+        Mutex::Autolock _l(mInflightLock);
+        if (mLogicalPreviewReady) {
+            mLogicalStartupSettings.clear();
+        }
+    }
+#endif
     mFirstRequest = false;
     return Status::OK;
 }
@@ -1574,6 +1680,12 @@ ndk::ScopedAStatus CameraDeviceSession::close() {
         mCirculatingBuffers.clear();
 #ifdef CAMERA_LOGICAL_ZOOM
         mInflightLogicalZoom.clear();
+        for (const auto& entry : mLogicalPausedRawRequests) {
+            for (const auto& buffer : entry.second.buffers) {
+                sHandleImporter.closeFence(buffer.acquire_fence);
+            }
+        }
+        mLogicalPausedRawRequests.clear();
 #endif
 
         mClosed = true;
@@ -1690,6 +1802,12 @@ status_t CameraDeviceSession::constructCaptureResult(CaptureResult& result,
 
 #ifdef CAMERA_LOGICAL_ZOOM
         if (mLogicalZoomEnabled && hal_result->partial_result == mNumPartialResults) {
+            if (mLogicalRawSession) {
+                mLogicalPreviewReady = true;
+                if (mLogicalRawPauseFrames > 0 && frameNumber >= mLogicalZoomChangeFrame) {
+                    --mLogicalRawPauseFrames;
+                }
+            }
             float fallbackZoom = mLastLogicalZoom;
             auto zoomIt = mInflightLogicalZoom.find(frameNumber);
             if (zoomIt != mInflightLogicalZoom.end()) {
@@ -1856,8 +1974,50 @@ void CameraDeviceSession::sProcessCaptureResult(const camera3_callback_ops* cb,
     std::vector<const camera_metadata_t*> physCamMdArray;
     sShrinkCaptureResult(&shadowResult, hal_result, &compactMds, &physCamMdArray, handlePhysCam);
 
+#ifdef CAMERA_LOGICAL_ZOOM
+    std::vector<camera3_stream_buffer_t> outputBuffers;
+    PausedRawRequest paused;
+    if (hal_result->num_output_buffers > 0) {
+        {
+            Mutex::Autolock _l(d->mInflightLock);
+            auto it = d->mLogicalPausedRawRequests.find(hal_result->frame_number);
+            if (it != d->mLogicalPausedRawRequests.end()) {
+                paused = std::move(it->second);
+                d->mLogicalPausedRawRequests.erase(it);
+            }
+        }
+        if (!paused.buffers.empty()) {
+            // Return skipped RAW buffers alongside the real preview buffer,
+            // keeping the driver's shutter/flush notification ordering.
+            outputBuffers.assign(hal_result->output_buffers,
+                                 hal_result->output_buffers + hal_result->num_output_buffers);
+            for (auto& buffer : paused.buffers) {
+                if (!paused.failed) {
+                    camera3_notify_msg_t notification{};
+                    notification.type = CAMERA3_MSG_ERROR;
+                    notification.message.error.frame_number = hal_result->frame_number;
+                    notification.message.error.error_stream = buffer.stream;
+                    notification.message.error.error_code = CAMERA3_MSG_ERROR_BUFFER;
+                    sNotify(cb, &notification);
+                }
+                buffer.status = CAMERA3_BUFFER_STATUS_ERROR;
+                buffer.release_fence = buffer.acquire_fence;
+                buffer.acquire_fence = -1;
+                outputBuffers.push_back(buffer);
+            }
+            shadowResult.num_output_buffers = outputBuffers.size();
+            shadowResult.output_buffers = outputBuffers.data();
+        }
+    }
+#endif
+
     status_t ret = d->constructCaptureResult(result, &shadowResult);
     if (ret != OK) {
+#ifdef CAMERA_LOGICAL_ZOOM
+        for (const auto& buffer : paused.buffers) {
+            sHandleImporter.closeFence(buffer.release_fence);
+        }
+#endif
         return;
     }
 
@@ -1916,6 +2076,12 @@ void CameraDeviceSession::sNotify(const camera3_callback_ops* cb, const camera3_
                 }
 #ifdef CAMERA_LOGICAL_ZOOM
                 d->mInflightLogicalZoom.erase(error.frameNumber);
+                if (error.errorCode == ErrorCode::ERROR_REQUEST) {
+                    auto paused = d->mLogicalPausedRawRequests.find(error.frameNumber);
+                    if (paused != d->mLogicalPausedRawRequests.end()) {
+                        paused->second.failed = true;
+                    }
+                }
 #endif
 
             } break;

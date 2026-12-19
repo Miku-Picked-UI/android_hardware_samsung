@@ -353,6 +353,20 @@ class CameraDeviceSession : public BnCameraDeviceSession, protected camera3_call
     float mLogicalMaxZoom = 1.0f;
     float mLastLogicalZoom = 1.0f;
     std::map<uint32_t, float> mInflightLogicalZoom;
+    // Protected by mInflightLock. Only used for logical sessions with RAW and preview streams.
+    bool mLogicalRawSession = false;
+    std::unordered_set<int> mLogicalRawStreamIds;
+    std::unordered_set<int> mLogicalPreviewStreamIds;
+    bool mLogicalPreviewReady = false;
+    uint8_t mLogicalCaptureIntent = ANDROID_CONTROL_CAPTURE_INTENT_PREVIEW;
+    uint32_t mLogicalZoomChangeFrame = 0;
+    uint32_t mLogicalRawPauseFrames = 0;
+    ::android::hardware::camera::common::helper::CameraMetadata mLogicalStartupSettings;
+    struct PausedRawRequest {
+        std::vector<camera3_stream_buffer_t> buffers;
+        bool failed = false;
+    };
+    std::map<uint32_t, PausedRawRequest> mLogicalPausedRawRequests;
 #endif
 
     bool initialize();

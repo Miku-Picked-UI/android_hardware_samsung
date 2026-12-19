@@ -310,7 +310,7 @@ void SamsungLogicalZoom::patchDefaultRequestSettings(CameraMetadata* settings) {
 
 bool SamsungLogicalZoom::patchRequestSettings(const CameraMetadata& chars, float minZoom,
                                               float maxZoom, CameraMetadata* requestSettings,
-                                              float* outZoomRatio) {
+                                              float* outZoomRatio, bool startOnWide) {
     if (requestSettings == nullptr || !sTags.valid) {
         return false;
     }
@@ -342,17 +342,30 @@ bool SamsungLogicalZoom::patchRequestSettings(const CameraMetadata& chars, float
         }
     }
 
-    float vendorZoom = std::clamp(controlZoom, minZoom, maxZoom);
+    float vendorZoom = startOnWide ? 1.0f : std::clamp(controlZoom, minZoom, maxZoom);
     if (outZoomRatio != nullptr) {
         *outZoomRatio = vendorZoom;
     }
 
-    camera_metadata_entry existing = requestSettings->find(sTags.scalerZoomRatio);
-    if (existing.count == 1 && existing.type == TYPE_FLOAT && existing.data.f[0] == vendorZoom) {
-        return false;
+    bool changed = false;
+    if (startOnWide && controlZoom != 1.0f) {
+        // The Exynos fast-AE sequence starts the wide sensor even if the first
+        // requested zoom selects an auxiliary sensor. Complete that sequence
+        // before letting the normal SAT transition select the other lens.
+        changed = requestSettings->update(ANDROID_CONTROL_ZOOM_RATIO, &vendorZoom, 1) == 0;
+        camera_metadata_ro_entry active = chars.find(ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+        if (active.count == 4) {
+            int32_t crop[4] = {0, 0, active.data.i32[2], active.data.i32[3]};
+            changed = requestSettings->update(ANDROID_SCALER_CROP_REGION, crop, 4) == 0 || changed;
+        }
     }
 
-    return requestSettings->update(sTags.scalerZoomRatio, &vendorZoom, 1) == 0;
+    camera_metadata_entry existing = requestSettings->find(sTags.scalerZoomRatio);
+    if (existing.count == 1 && existing.type == TYPE_FLOAT && existing.data.f[0] == vendorZoom) {
+        return changed;
+    }
+
+    return requestSettings->update(sTags.scalerZoomRatio, &vendorZoom, 1) == 0 || changed;
 }
 
 bool SamsungLogicalZoom::patchCaptureResult(const camera_metadata_t* halResult, float fallbackZoom,
