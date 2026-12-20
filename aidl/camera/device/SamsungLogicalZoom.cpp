@@ -251,6 +251,13 @@ void SamsungLogicalZoom::init(const sp<common::helper::SamsungCameraModule>& mod
     });
 }
 
+// The Exynos SAT plugin keeps the wide sensor open up to 9.99x and moves to the
+// telephoto sensor beyond it. A RAW capture on the telephoto sensor starts its
+// capture pipeline on the 3AA instance its preview is using, which overflows
+// the CSI DMA and makes the ISP firmware reset the device, so the logical camera
+// stays below that point.
+static constexpr float kLogicalMaxZoom = 9.9f;
+
 bool SamsungLogicalZoom::getZoomRange(const CameraMetadata& chars, float* minZoom, float* maxZoom) {
     if (!sTags.valid || !hasLogicalMultiCameraCapability(chars)) {
         return false;
@@ -271,7 +278,7 @@ bool SamsungLogicalZoom::getZoomRange(const CameraMetadata& chars, float* minZoo
     }
 
     if (minZoom != nullptr) *minZoom = minZ;
-    if (maxZoom != nullptr) *maxZoom = maxZ;
+    if (maxZoom != nullptr) *maxZoom = std::min(maxZ, kLogicalMaxZoom);
     return true;
 }
 
@@ -286,10 +293,12 @@ void SamsungLogicalZoom::patchCharacteristics(CameraMetadata* chars) {
         return;
     }
 
-    if (!chars->exists(ANDROID_CONTROL_ZOOM_RATIO_RANGE)) {
-        float zoomRange[2] = {minZoom, maxZoom};
-        chars->update(ANDROID_CONTROL_ZOOM_RATIO_RANGE, zoomRange, 2);
-    }
+    float zoomRange[2] = {minZoom, maxZoom};
+    chars->update(ANDROID_CONTROL_ZOOM_RATIO_RANGE, zoomRange, 2);
+
+    // The Exynos HAL reports an 8x crop limit here. Match the logical range so
+    // apps that size their zoom slider from this key reach the same maximum.
+    chars->update(ANDROID_SCALER_AVAILABLE_MAX_DIGITAL_ZOOM, &maxZoom, 1);
 
     appendKeysIfMissing(chars, ANDROID_REQUEST_AVAILABLE_CHARACTERISTICS_KEYS,
                         {ANDROID_CONTROL_ZOOM_RATIO_RANGE});
@@ -373,6 +382,33 @@ bool SamsungLogicalZoom::patchRequestSettings(const CameraMetadata& chars, float
     }
 
     bool changed = false;
+    camera_metadata_entry requestedZoom = requestSettings->find(ANDROID_CONTROL_ZOOM_RATIO);
+    if (!startOnWide && requestedZoom.count == 1 && requestedZoom.type == TYPE_FLOAT &&
+        requestedZoom.data.f[0] > maxZoom) {
+        // Keep the HAL's own zoom inside the advertised range as well.
+        changed = requestSettings->update(ANDROID_CONTROL_ZOOM_RATIO, &maxZoom, 1) == 0;
+    }
+
+    // The Exynos HAL only uses its zoom ratio to select the sensor and crops the
+    // output streams by the crop region alone. Express zoom above 1x as a
+    // centered crop region, so preview and processed outputs are cropped and
+    // the result crop region reports the field of view the RAW frames cover.
+    camera_metadata_entry cropEntry = requestSettings->find(ANDROID_SCALER_CROP_REGION);
+    if (!startOnWide && requestedZoom.count == 1 && requestedZoom.type == TYPE_FLOAT &&
+        vendorZoom > 1.0f && cropEntry.count >= 4 && cropEntry.data.i32[2] > 0 &&
+        cropEntry.data.i32[3] > 0) {
+        const int32_t width = cropEntry.data.i32[2];
+        const int32_t height = cropEntry.data.i32[3];
+        const int32_t zoomedWidth =
+                std::max(1, static_cast<int32_t>(std::lround(width / vendorZoom)));
+        const int32_t zoomedHeight =
+                std::max(1, static_cast<int32_t>(std::lround(height / vendorZoom)));
+        int32_t zoomedCrop[4] = {cropEntry.data.i32[0] + (width - zoomedWidth) / 2,
+                                 cropEntry.data.i32[1] + (height - zoomedHeight) / 2,
+                                 zoomedWidth, zoomedHeight};
+        changed = requestSettings->update(ANDROID_SCALER_CROP_REGION, zoomedCrop, 4) == 0 ||
+                  changed;
+    }
     if (startOnWide && controlZoom != 1.0f) {
         // The Exynos fast-AE sequence starts the wide sensor even if the first
         // requested zoom selects an auxiliary sensor. Complete that sequence
@@ -391,6 +427,13 @@ bool SamsungLogicalZoom::patchRequestSettings(const CameraMetadata& chars, float
     }
 
     return requestSettings->update(sTags.scalerZoomRatio, &vendorZoom, 1) == 0 || changed;
+}
+
+bool SamsungLogicalZoom::setVendorZoomRatio(CameraMetadata* requestSettings, float zoomRatio) {
+    if (requestSettings == nullptr || !sTags.valid) {
+        return false;
+    }
+    return requestSettings->update(sTags.scalerZoomRatio, &zoomRatio, 1) == 0;
 }
 
 bool SamsungLogicalZoom::patchCaptureResult(const camera_metadata_t* halResult, float fallbackZoom,

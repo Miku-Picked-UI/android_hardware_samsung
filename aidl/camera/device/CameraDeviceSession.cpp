@@ -67,6 +67,9 @@ static constexpr nsecs_t LOGICAL_RAW_STARTUP_HOLD = ms2ns(1000);
 // instance and trips a fatal ISP firmware assert (kernel panic), so RAW stays
 // off until the HAL has returned to single-sensor operation.
 static constexpr nsecs_t LOGICAL_RAW_ZOOM_HOLD = ms2ns(7000);
+// Zoom-in ramps starting at or below this ratio (the ultrawide's native field
+// of view, shown as 0.6x by camera apps) are sent to the HAL as 1.0x.
+static constexpr float LOGICAL_ZOOM_SNAP_START = 0.65f;
 #endif
 
 HandleImporter CameraDeviceSession::sHandleImporter;
@@ -1079,6 +1082,9 @@ ndk::ScopedAStatus CameraDeviceSession::configureStreams(
         mLogicalStartupSettings.clear();
         mLogicalRawResumeTime = 0;
         mLogicalCfaShiftFrames.clear();
+        mLogicalZoomSnap = false;
+        mLogicalPrevRequestedZoom = 1.0f;
+        mLogicalSnapSettings.clear();
         mLastLogicalZoom = 1.0f;
         mInflightLogicalZoom.clear();
 #endif
@@ -1473,7 +1479,17 @@ Status CameraDeviceSession::processOneCaptureRequest(const CaptureRequest& reque
             }
         }
     }
-    if (mLogicalZoomEnabled && (halRequest.settings != nullptr || replayStartupSettings)) {
+    bool replaySnapSettings = false;
+    if (mLogicalZoomSnap && halRequest.settings == nullptr && !replayStartupSettings) {
+        // The ramp stopped below 1.0x without new settings: send the zoom the
+        // framework last asked for instead of the 1.0x the HAL still holds.
+        mLogicalZoomSnap = false;
+        settingsOverride = mLogicalSnapSettings;
+        replaySnapSettings = true;
+        settingsOverridden = true;
+    }
+    if (mLogicalZoomEnabled &&
+        (halRequest.settings != nullptr || replayStartupSettings || replaySnapSettings)) {
         if (!settingsOverridden) {
             settingsOverride = halRequest.settings;  // clones
         }
@@ -1481,6 +1497,32 @@ Status CameraDeviceSession::processOneCaptureRequest(const CaptureRequest& reque
                                                      &settingsOverride, &logicalZoomApplied,
                                                      startOnWide)) {
             settingsOverridden = true;
+        }
+        if (!startOnWide && !replayStartupSettings && !replaySnapSettings) {
+            // While a zoom ramp runs on the ultrawide sensor, the Exynos SAT
+            // preview overshoots the requested field of view and only snaps
+            // back once it switches to the wide sensor. Apps animate the 0.6x
+            // to 1x button as such a ramp, so send a ramp that starts near the
+            // ultrawide's native zoom as 1.0x until it ends; if it stops below
+            // 1.0x the requested zoom is sent again.
+            float requested = logicalZoomApplied;
+            float previous = mLogicalPrevRequestedZoom;
+            bool rising = requested > previous + 0.001f;
+            if (mLogicalZoomSnap && (!rising || requested >= 1.0f)) {
+                mLogicalZoomSnap = false;
+            } else if (!mLogicalZoomSnap && rising && requested < 1.0f &&
+                       previous <= LOGICAL_ZOOM_SNAP_START) {
+                mLogicalZoomSnap = true;
+            }
+            mLogicalPrevRequestedZoom = requested;
+            if (mLogicalZoomSnap) {
+                mLogicalSnapSettings = settingsOverride;
+                if (SamsungLogicalZoom::setVendorZoomRatio(&settingsOverride, 1.0f)) {
+                    logicalZoomApplied = 1.0f;
+                }
+            }
+        } else if (replaySnapSettings) {
+            mLogicalPrevRequestedZoom = logicalZoomApplied;
         }
     }
 #else

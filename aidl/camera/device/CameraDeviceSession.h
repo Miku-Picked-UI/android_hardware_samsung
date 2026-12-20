@@ -364,6 +364,11 @@ class CameraDeviceSession : public BnCameraDeviceSession, protected camera3_call
     bool mLogicalUltraWideCfaShift = false;
     // Frames whose RAW buffer comes from the ultrawide camera and needs the CFA shift.
     std::unordered_set<uint32_t> mLogicalCfaShiftFrames;
+    // Zoom-in ramps that start at the minimum zoom are sent to the HAL as 1.0x until the ramp
+    // ends; see processOneCaptureRequest(). Only used on the request thread.
+    bool mLogicalZoomSnap = false;
+    float mLogicalPrevRequestedZoom = 1.0f;
+    ::android::hardware::camera::common::helper::CameraMetadata mLogicalSnapSettings;
     ::android::hardware::camera::common::helper::CameraMetadata mLogicalStartupSettings;
     struct PausedRawRequest {
         std::vector<camera3_stream_buffer_t> buffers;
