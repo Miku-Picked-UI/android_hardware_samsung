@@ -110,6 +110,9 @@ CameraDeviceSession::CameraDeviceSession(camera3_device_t* device,
 #ifdef CAMERA_LOGICAL_ZOOM
     mLogicalZoomEnabled =
             SamsungLogicalZoom::getZoomRange(mDeviceInfo, &mLogicalMinZoom, &mLogicalMaxZoom);
+    mLogicalUltraWideCfaShift =
+            mLogicalZoomEnabled &&
+            SamsungLogicalZoom::ultraWideNeedsCfaShift(mDeviceInfo, mPhysicalCameraIds);
 #endif
 
     mInitFail = initialize();
@@ -1075,6 +1078,7 @@ ndk::ScopedAStatus CameraDeviceSession::configureStreams(
         mLogicalPreviewReady = false;
         mLogicalStartupSettings.clear();
         mLogicalRawResumeTime = 0;
+        mLogicalCfaShiftFrames.clear();
         mLastLogicalZoom = 1.0f;
         mInflightLogicalZoom.clear();
 #endif
@@ -1594,6 +1598,16 @@ Status CameraDeviceSession::processOneCaptureRequest(const CaptureRequest& reque
                         std::move(pausedRawBuffers);
             }
         }
+        // Below 1.0x the Exynos HAL captures from the ultrawide sensor.
+        if (logicalRawSession && mLogicalUltraWideCfaShift && mLastLogicalZoom < 1.0f) {
+            for (uint32_t i = 0; i < halRequest.num_output_buffers; i++) {
+                int streamId = static_cast<Camera3Stream*>(halRequest.output_buffers[i].stream)->mId;
+                if (mLogicalRawStreamIds.count(streamId) != 0) {
+                    mLogicalCfaShiftFrames.insert(request.frameNumber);
+                    break;
+                }
+            }
+        }
     }
 #endif
 
@@ -1683,6 +1697,7 @@ ndk::ScopedAStatus CameraDeviceSession::close() {
         mCirculatingBuffers.clear();
 #ifdef CAMERA_LOGICAL_ZOOM
         mInflightLogicalZoom.clear();
+        mLogicalCfaShiftFrames.clear();
         for (const auto& entry : mLogicalPausedRawRequests) {
             for (const auto& buffer : entry.second.buffers) {
                 sHandleImporter.closeFence(buffer.acquire_fence);
@@ -1986,6 +2001,32 @@ void CameraDeviceSession::sProcessCaptureResult(const camera3_callback_ops* cb,
     std::vector<camera3_stream_buffer_t> outputBuffers;
     PausedRawRequest paused;
     if (hal_result->num_output_buffers > 0) {
+        bool cfaShift = false;
+        {
+            Mutex::Autolock _l(d->mInflightLock);
+            for (uint32_t i = 0; i < hal_result->num_output_buffers; i++) {
+                int streamId =
+                        static_cast<Camera3Stream*>(hal_result->output_buffers[i].stream)->mId;
+                if (d->mLogicalRawStreamIds.count(streamId) != 0 &&
+                    d->mLogicalCfaShiftFrames.erase(hal_result->frame_number) != 0) {
+                    cfaShift = true;
+                }
+            }
+        }
+        if (cfaShift) {
+            // Ultrawide RAW uses a CFA one column apart from the advertised
+            // one; align it so apps demosaic it with the right colors.
+            for (uint32_t i = 0; i < hal_result->num_output_buffers; i++) {
+                const camera3_stream_buffer_t& buffer = hal_result->output_buffers[i];
+                Camera3Stream* stream = static_cast<Camera3Stream*>(buffer.stream);
+                if (buffer.status == CAMERA3_BUFFER_STATUS_OK &&
+                    stream->format == HAL_PIXEL_FORMAT_RAW16 &&
+                    d->mLogicalRawStreamIds.count(stream->mId) != 0) {
+                    SamsungLogicalZoom::shiftRaw16Columns(buffer.buffer, buffer.release_fence,
+                                                          stream->width, stream->height);
+                }
+            }
+        }
         {
             Mutex::Autolock _l(d->mInflightLock);
             auto it = d->mLogicalPausedRawRequests.find(hal_result->frame_number);

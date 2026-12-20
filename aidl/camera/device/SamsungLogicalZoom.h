@@ -9,6 +9,9 @@
 #include <SamsungCameraModule.h>
 #include <system/camera_metadata.h>
 
+#include <string>
+#include <unordered_set>
+
 namespace android {
 namespace hardware {
 namespace camera {
@@ -71,6 +74,18 @@ class SamsungLogicalZoom {
 
     // Replaces out-of-range AF, AE and AWB states in |result| with INACTIVE.
     static void sanitizeStates(common::helper::CameraMetadata* result);
+
+    // Returns true if RAW frames captured by the ultrawide (shortest focal length) physical camera
+    // of the logical camera |chars| use a color filter arrangement that is one column offset from
+    // the one |chars| advertises (e.g. RGGB vs GRBG), so that dropping the first column of each
+    // row makes them match.
+    static bool ultraWideNeedsCfaShift(const common::helper::CameraMetadata& chars,
+                                       const std::unordered_set<std::string>& physicalIds);
+
+    // Shifts each row of the RAW16 |buffer| (|width| x |height|) left by one pixel, keeping the
+    // color filter phase of the last column. Returns true on success.
+    static bool shiftRaw16Columns(buffer_handle_t* buffer, int releaseFence, uint32_t width,
+                                  uint32_t height);
 };
 
 }  // namespace implementation

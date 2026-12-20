@@ -7,7 +7,11 @@
 
 #include "SamsungLogicalZoom.h"
 
+#include <HandleImporter.h>
+#include <cutils/native_handle.h>
+#include <hardware/gralloc.h>
 #include <log/log.h>
+#include <poll.h>
 #include <system/camera_vendor_tags.h>
 #include <system/graphics-base.h>
 
@@ -44,6 +48,26 @@ struct SamsungLogicalZoomTags {
 
 std::once_flag sInitFlag;
 SamsungLogicalZoomTags sTags;
+sp<common::helper::SamsungCameraModule> sModule;
+common::helper::HandleImporter sRawImporter;
+
+// Returns the color filter arrangement and shortest focal length from |info|.
+bool getCfaAndFocalLength(const camera_metadata_t* info, uint8_t* cfa, float* focalLength) {
+    camera_metadata_ro_entry_t entry{};
+    if (find_camera_metadata_ro_entry(info, ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT,
+                                      &entry) != 0 ||
+        entry.count < 1) {
+        return false;
+    }
+    *cfa = entry.data.u8[0];
+    if (find_camera_metadata_ro_entry(info, ANDROID_LENS_INFO_AVAILABLE_FOCAL_LENGTHS, &entry) !=
+                0 ||
+        entry.count < 1) {
+        return false;
+    }
+    *focalLength = *std::min_element(entry.data.f, entry.data.f + entry.count);
+    return true;
+}
 
 bool findTag(const vendor_tag_ops_t& ops, const std::vector<uint32_t>& tags, const char* section,
              const char* name, uint32_t* out) {
@@ -191,6 +215,7 @@ void patchLogicalRawSupport(CameraMetadata* chars) {
 
 void SamsungLogicalZoom::init(const sp<common::helper::SamsungCameraModule>& module) {
     std::call_once(sInitFlag, [&module]() {
+        sModule = module;
         if (module == nullptr || !module->isVendorTagDefined()) {
             return;
         }
@@ -439,6 +464,115 @@ void SamsungLogicalZoom::sanitizeStates(CameraMetadata* result) {
             result->update(limit.tag, &limit.fallback, 1);
         }
     }
+}
+
+bool SamsungLogicalZoom::ultraWideNeedsCfaShift(const CameraMetadata& chars,
+                                                const std::unordered_set<std::string>& physicalIds) {
+    camera_metadata_ro_entry logicalCfa = chars.find(ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT);
+    if (sModule == nullptr || logicalCfa.count < 1) {
+        return false;
+    }
+
+    uint8_t ultraWideCfa = 0;
+    float ultraWideFocalLength = 0.0f;
+    std::string ultraWideId;
+    for (const auto& id : physicalIds) {
+        char* end = nullptr;
+        long idInt = strtol(id.c_str(), &end, 10);
+        if (end == id.c_str() || *end != '\0') {
+            continue;
+        }
+        // Physical cameras that are also public cameras are only reachable
+        // through getCameraInfo().
+        const camera_metadata_t* info = nullptr;
+        camera_metadata_t* physicalInfo = nullptr;
+        struct camera_info cameraInfo {};
+        if (sModule->getPhysicalCameraInfo(static_cast<int>(idInt), &physicalInfo) == 0 &&
+            physicalInfo != nullptr) {
+            info = physicalInfo;
+        } else if (sModule->getCameraInfo(static_cast<int>(idInt), &cameraInfo) == 0) {
+            info = cameraInfo.static_camera_characteristics;
+        }
+        if (info == nullptr) {
+            continue;
+        }
+        uint8_t cfa = 0;
+        float focalLength = 0.0f;
+        if (getCfaAndFocalLength(info, &cfa, &focalLength) &&
+            (ultraWideId.empty() || focalLength < ultraWideFocalLength)) {
+            ultraWideCfa = cfa;
+            ultraWideFocalLength = focalLength;
+            ultraWideId = id;
+        }
+    }
+    if (ultraWideId.empty()) {
+        return false;
+    }
+
+    auto oneColumnApart = [](uint8_t a, uint8_t b) {
+        auto pair = [&](uint8_t x, uint8_t y) {
+            return (a == x && b == y) || (a == y && b == x);
+        };
+        return pair(ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB,
+                    ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GRBG) ||
+               pair(ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GBRG,
+                    ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_BGGR);
+    };
+    uint8_t advertised = logicalCfa.data.u8[0];
+    if (ultraWideCfa == advertised) {
+        return false;
+    }
+    if (!oneColumnApart(ultraWideCfa, advertised)) {
+        ALOGW("%s: ultrawide %s CFA %u cannot be aligned to logical CFA %u", __FUNCTION__,
+              ultraWideId.c_str(), ultraWideCfa, advertised);
+        return false;
+    }
+    ALOGI("%s: ultrawide %s CFA %u differs from logical CFA %u, shifting its RAW frames",
+          __FUNCTION__, ultraWideId.c_str(), ultraWideCfa, advertised);
+    return true;
+}
+
+bool SamsungLogicalZoom::shiftRaw16Columns(buffer_handle_t* buffer, int releaseFence,
+                                           uint32_t width, uint32_t height) {
+    if (buffer == nullptr || *buffer == nullptr || width < 3 || height == 0) {
+        return false;
+    }
+    if (releaseFence >= 0) {
+        struct pollfd pfd = {.fd = releaseFence, .events = POLLIN, .revents = 0};
+        if (poll(&pfd, 1, 1000) != 1) {
+            ALOGE("%s: timed out waiting for RAW buffer fence", __FUNCTION__);
+            return false;
+        }
+    }
+
+    uint32_t stride = 0;
+    if (sRawImporter.getMonoPlanarStrideBytes(*buffer, &stride) != OK || stride == 0) {
+        stride = width * sizeof(uint16_t);
+    }
+    if (stride < width * sizeof(uint16_t)) {
+        ALOGE("%s: invalid RAW stride %u for width %u", __FUNCTION__, stride, width);
+        return false;
+    }
+
+    void* data = sRawImporter.lock(*buffer, GRALLOC_USAGE_SW_READ_OFTEN | GRALLOC_USAGE_SW_WRITE_OFTEN,
+                                   android::Rect(width, height));
+    if (data == nullptr) {
+        ALOGE("%s: failed to lock RAW buffer", __FUNCTION__);
+        return false;
+    }
+    for (uint32_t y = 0; y < height; y++) {
+        uint16_t* row = reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(data) + y * stride);
+        memmove(row, row + 1, (width - 1) * sizeof(uint16_t));
+        // The new last column must keep the color of the column it replaces.
+        row[width - 1] = row[width - 3];
+    }
+    int fence = sRawImporter.unlock(*buffer);
+    if (fence >= 0) {
+        struct pollfd pfd = {.fd = fence, .events = POLLIN, .revents = 0};
+        poll(&pfd, 1, 1000);
+        close(fence);
+    }
+    return true;
 }
 
 }  // namespace implementation

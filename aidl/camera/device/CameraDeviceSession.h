@@ -360,6 +360,10 @@ class CameraDeviceSession : public BnCameraDeviceSession, protected camera3_call
     bool mLogicalPreviewReady = false;
     // RAW output is withheld from preview requests until this monotonic time.
     nsecs_t mLogicalRawResumeTime = 0;
+    // Set if ultrawide RAW frames need a one-column shift to match the logical camera CFA.
+    bool mLogicalUltraWideCfaShift = false;
+    // Frames whose RAW buffer comes from the ultrawide camera and needs the CFA shift.
+    std::unordered_set<uint32_t> mLogicalCfaShiftFrames;
     ::android::hardware::camera::common::helper::CameraMetadata mLogicalStartupSettings;
     struct PausedRawRequest {
         std::vector<camera3_stream_buffer_t> buffers;
